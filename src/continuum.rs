@@ -13,6 +13,17 @@ pub struct ContinuumSample {
 }
 
 impl ContinuumSample {
+    pub(crate) fn validate(self) -> Result<()> {
+        ensure!(
+            self.extinction.is_finite()
+                && self.extinction >= 0.0
+                && self.source_function.is_finite()
+                && self.source_function >= 0.0,
+            "invalid dust continuum sample"
+        );
+        Ok(())
+    }
+
     /// Linearly interpolates $\alpha_\nu$ and $S_\nu$ in wavelength.
     /// Supply both endpoint samples in increasing wavelength order and use
     /// the same wavelength unit throughout. The local continuum emissivity
@@ -31,15 +42,8 @@ impl ContinuumSample {
                 && (lower..=upper).contains(&wavelength),
             "invalid wavelength interval or target"
         );
-        for sample in [left, right] {
-            ensure!(
-                sample.extinction.is_finite()
-                    && sample.extinction >= 0.0
-                    && sample.source_function.is_finite()
-                    && sample.source_function >= 0.0,
-                "invalid dust continuum sample"
-            );
-        }
+        left.validate()?;
+        right.validate()?;
         let span = upper - lower;
         let w_left = (upper - wavelength) / span;
         let w_right = (wavelength - lower) / span;

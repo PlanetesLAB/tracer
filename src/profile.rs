@@ -6,6 +6,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use codata::aliases::C_CGS;
 
+use crate::continuum::ContinuumSample;
 use crate::line::{DopplerWidth, LineCoefficients};
 use crate::transfer::constant_segment;
 
@@ -251,5 +252,51 @@ pub fn trace_isolated_line(
             segment.projected_velocity,
         )?;
         constant_segment(intensity, line.emissivity, line.absorption, segment.length)
+    })
+}
+
+/// Uniform ray segment containing dust and the selected line components.
+pub struct BlendedLineSegment<'a> {
+    pub components: &'a [BlendComponent],
+    pub continuum: ContinuumSample,
+    /// Projected gas velocity toward the observer in $\mathrm{cm\,s^{-1}}$.
+    pub projected_velocity: f64,
+    /// Path length through the segment in $\mathrm{cm}$.
+    pub length: f64,
+}
+
+/// Returns total emergent specific intensity at one channel velocity in
+/// $\mathrm{cm\,s^{-1}}$. Supply segments in propagation order, starting at
+/// the incident boundary. An empty component list gives dust-only transfer.
+///
+/// # Errors
+///
+/// Requires finite channel velocity, nonnegative finite incident intensity,
+/// and valid continuum, line, and segment inputs.
+pub fn trace_blended_lines(
+    incident: f64,
+    channel_velocity: f64,
+    segments: &[BlendedLineSegment<'_>],
+    profile: &GaussianProfile,
+) -> Result<f64> {
+    ensure!(
+        channel_velocity.is_finite() && incident.is_finite() && incident >= 0.0,
+        "invalid channel velocity or incident intensity"
+    );
+    segments.iter().try_fold(incident, |intensity, segment| {
+        let dust = segment.continuum;
+        dust.validate()?;
+        let line = profile.blended_coefficients(
+            segment.components,
+            channel_velocity,
+            segment.projected_velocity,
+        )?;
+        constant_segment(
+            intensity,
+            dust.extinction
+                .mul_add(dust.source_function, line.emissivity),
+            dust.extinction + line.absorption,
+            segment.length,
+        )
     })
 }
