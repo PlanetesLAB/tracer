@@ -1,7 +1,10 @@
 //! Doppler-shifted emission and absorption of isolated and blended Gaussian lines.
 
+use std::ops::Range;
+
 use anyhow::Result;
 use anyhow::ensure;
+use codata::aliases::C_CGS;
 
 use crate::line::{DopplerWidth, LineCoefficients};
 use crate::transfer::constant_segment;
@@ -24,8 +27,81 @@ pub struct GaussianTable {
 pub struct BlendComponent {
     pub centre: LineCoefficients,
     pub width: DopplerWidth,
-    /// Rest-line offset $c(\nu_i-\nu_{\rm ref})/\nu_{\rm ref}$ in $\mathrm{cm\,s^{-1}}$.
+    /// Rest-line velocity offset in $\mathrm{cm\,s^{-1}}$, positive for higher frequencies.
     pub velocity_offset: f64,
+}
+
+/// Transitions whose spectral windows overlap that of one reference line.
+pub struct BlendWindow {
+    first: usize,
+    offsets: Vec<f64>,
+    half_width: f64,
+}
+
+impl BlendWindow {
+    /// Selects the reference line and neighbours with rest-line separation below $2V$.
+    /// Supply rest wavelengths in a common unit, in nondecreasing order, a zero-based
+    /// reference index, and the velocity half-width $V$ in $\mathrm{cm\,s^{-1}}$.
+    ///
+    /// # Errors
+    ///
+    /// Requires positive finite wavelengths, a valid index, and $0 \leq 2V < c$.
+    pub fn new(wavelengths: &[f64], reference: usize, half_width: f64) -> Result<Self> {
+        ensure!(
+            reference < wavelengths.len(),
+            "invalid reference line index"
+        );
+        ensure!(
+            wavelengths.iter().all(|w| w.is_finite() && *w > 0.0) && wavelengths.is_sorted(),
+            "expected positive finite wavelengths in nondecreasing order"
+        );
+        ensure!(
+            (0.0..C_CGS / 2.0).contains(&half_width),
+            "invalid blend half-width"
+        );
+        let beta = 2.0 * half_width / C_CGS;
+        let limit = ((1.0 + beta) / (1.0 - beta)).sqrt();
+        let centre = wavelengths[reference];
+        let first = wavelengths[..reference].partition_point(|&w| centre / w >= limit);
+        let after = reference + 1;
+        let end = after + wavelengths[after..].partition_point(|&w| w / centre < limit);
+        let offsets = wavelengths[first..end]
+            .iter()
+            .map(|w| {
+                let ratio_squared = (w / centre).powi(2);
+                C_CGS * (1.0 - ratio_squared) / (1.0 + ratio_squared)
+            })
+            .collect();
+        Ok(Self {
+            first,
+            offsets,
+            half_width,
+        })
+    }
+
+    /// Returns the original catalogue range and its aligned rest-line velocity offsets.
+    /// For $r=\lambda_i/\lambda_{\rm ref}$, the signed offset is $c(1-r^2)/(1+r^2)$.
+    /// Includes both endpoints of $[v-V,v+V]$, with $v$ in $\mathrm{cm\,s^{-1}}$.
+    ///
+    /// # Errors
+    ///
+    /// Requires a channel velocity within the reference window $[-V,V]$.
+    pub fn channel_range(&self, velocity: f64) -> Result<(Range<usize>, &[f64])> {
+        ensure!(
+            velocity.abs() <= self.half_width,
+            "channel outside blend window"
+        );
+        let start = self
+            .offsets
+            .partition_point(|&v| v > velocity + self.half_width);
+        let end = self
+            .offsets
+            .partition_point(|&v| v >= velocity - self.half_width);
+        Ok((
+            self.first + start..self.first + end,
+            &self.offsets[start..end],
+        ))
+    }
 }
 
 impl GaussianProfile {
