@@ -3,6 +3,7 @@
 //! Molecular excitation and radiative transfer.
 
 pub mod collision;
+pub mod continuum;
 pub mod equilibrium;
 pub mod escape;
 pub mod line;
