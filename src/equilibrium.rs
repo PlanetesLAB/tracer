@@ -1,8 +1,9 @@
 //! Optically thin statistical equilibrium in a prescribed radiation field.
 
+use anyhow::Context;
 use anyhow::Result;
-use anyhow::{anyhow, ensure};
-use nalgebra::{DMatrix, DVector};
+use anyhow::ensure;
+use ndarray_linalg::{FactorizeInto, Solve};
 use planetes_ext::types::{RMatrix, RVector};
 
 use crate::collision::Level;
@@ -120,8 +121,8 @@ fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
     // Solve inflow = outflow relative to the anchor population. Transient
     // levels have exactly zero population and never enter the factorization.
     let m = active.len();
-    let mut balance = DMatrix::zeros(m, m);
-    let mut inflow = DVector::zeros(m);
+    let mut balance = RMatrix::zeros((m, m));
+    let mut inflow = RVector::zeros(m);
     for (row, &i) in active.iter().enumerate() {
         let loss = rates.row(i).sum();
         ensure!(loss.is_finite(), "total transition rate overflow");
@@ -129,14 +130,17 @@ fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
             balance[(row, col)] = if i == j { loss } else { -rates[[j, i]] };
         }
         inflow[row] = rates[[anchor, i]];
-        let scale = balance.row(row).amax().max(inflow[row]);
-        balance.row_mut(row).apply(|v| *v /= scale);
+        let scale = balance
+            .row(row)
+            .fold(inflow[row], |peak, x| peak.max(x.abs()));
+        balance.row_mut(row).mapv_inplace(|v| v / scale);
         inflow[row] /= scale;
     }
     let relative = balance
-        .lu()
-        .solve(&inflow)
-        .ok_or_else(|| anyhow!("singular level balance matrix"))?;
+        .factorize_into()
+        .context("level balance factorization failed")?
+        .solve_into(inflow)
+        .context("level balance solve failed")?;
     for (&i, &value) in active.iter().zip(relative.iter()) {
         ensure!(
             value.is_finite() && value >= 0.0,
@@ -144,7 +148,7 @@ fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
         );
         population[i] = value;
     }
-    let peak = relative.amax().max(1.0);
+    let peak = relative.iter().copied().fold(1.0, f64::max);
     population /= peak;
     let total = population.sum();
     Ok(population / total)
