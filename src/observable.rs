@@ -1,4 +1,4 @@
-//! Homogeneous line observables and unresolved flux density.
+//! Homogeneous line observables, observer channel wavelengths, and unresolved flux density.
 
 use std::f64::consts::PI;
 
@@ -9,6 +9,29 @@ use codata::aliases::{C_CGS, H_CGS, K_CGS};
 use crate::line::DopplerWidth;
 use crate::line::{absorption_cross_section, emission_per_particle};
 use crate::transfer::mean_transmission;
+
+/// Returns the channel wavelength $\lambda=\lambda_0\sqrt{(c-v)/(c+v)}$
+/// in the same unit as the rest wavelength. Supply the channel velocity
+/// in $\mathrm{cm\,s^{-1}}$, positive toward the observer.
+///
+/// # Errors
+///
+/// Requires a positive finite rest wavelength, $|v|<c$, and a representable
+/// positive channel wavelength.
+pub fn channel_wavelength(rest_wavelength: f64, channel_velocity: f64) -> Result<f64> {
+    ensure!(
+        rest_wavelength.is_finite() && rest_wavelength > 0.0,
+        "invalid rest wavelength"
+    );
+    ensure!(channel_velocity.abs() < C_CGS, "invalid channel velocity");
+    let wavelength =
+        rest_wavelength * ((C_CGS - channel_velocity) / (C_CGS + channel_velocity)).sqrt();
+    ensure!(
+        wavelength.is_finite() && wavelength > 0.0,
+        "unrepresentable channel wavelength"
+    );
+    Ok(wavelength)
+}
 
 /// Integrates one observer channel, $F_\nu=\sum_i I_{\nu,i}A_i/d^2$.
 /// Each ray supplies its emergent specific intensity in
