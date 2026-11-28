@@ -1,7 +1,58 @@
-//! Dust continuum at the wavelength of a line.
+//! Dust and incident stellar continuum at the wavelength of a line.
 
 use anyhow::Result;
 use anyhow::ensure;
+use planetes_ext::interp::linear;
+
+fn check_wavelength(lower: f64, upper: f64, wavelength: f64) -> Result<()> {
+    ensure!(
+        lower > 0.0 && upper.is_finite() && lower < upper && (lower..=upper).contains(&wavelength),
+        "invalid wavelength interval or target"
+    );
+    Ok(())
+}
+
+/// Interpolates an incident stellar spectrum as a power law in wavelength.
+/// Supply two ordered $(\lambda,F_\nu)$ samples in consistent units.
+/// Returns the supplied value at either endpoint. A zero at either endpoint
+/// gives zero throughout the open interval.
+///
+/// # Errors
+///
+/// Requires positive finite wavelengths bracketing the target and
+/// nonnegative finite spectral values.
+pub fn interpolate_stellar_spectrum(endpoints: [(f64, f64); 2], wavelength: f64) -> Result<f64> {
+    let [(lower, left), (upper, right)] = endpoints;
+    check_wavelength(lower, upper, wavelength)?;
+    ensure!(
+        [left, right].iter().all(|v| v.is_finite() && *v >= 0.0),
+        "invalid stellar spectrum"
+    );
+    if wavelength <= lower {
+        return Ok(left);
+    }
+    if wavelength >= upper {
+        return Ok(right);
+    }
+    if left == 0.0 || right == 0.0 {
+        return Ok(0.0);
+    }
+    // Relative coordinates resolve narrow wavelength intervals even at large wavelengths.
+    let log_ratio = |w: f64| {
+        let relative = (w - lower) / lower;
+        if relative.is_finite() {
+            relative.ln_1p()
+        } else {
+            w.ln() - lower.ln()
+        }
+    };
+    Ok(linear(
+        log_ratio(wavelength),
+        &[0.0, log_ratio(upper)],
+        &[left.ln(), right.ln()],
+    )
+    .exp())
+}
 
 /// Local dust extinction and total continuum source function.
 #[derive(Clone, Copy, Debug)]
@@ -35,13 +86,7 @@ impl ContinuumSample {
     /// nonnegative finite extinction and source function at both endpoints.
     pub fn interpolate(endpoints: [(f64, Self); 2], wavelength: f64) -> Result<Self> {
         let [(lower, left), (upper, right)] = endpoints;
-        ensure!(
-            lower > 0.0
-                && upper.is_finite()
-                && lower < upper
-                && (lower..=upper).contains(&wavelength),
-            "invalid wavelength interval or target"
-        );
+        check_wavelength(lower, upper, wavelength)?;
         left.validate()?;
         right.validate()?;
         let span = upper - lower;
