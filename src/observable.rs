@@ -1,4 +1,4 @@
-//! Line observables along a ray through a uniform molecular column.
+//! Homogeneous line observables and unresolved flux density.
 
 use std::f64::consts::PI;
 
@@ -9,6 +9,45 @@ use codata::aliases::{C_CGS, H_CGS, K_CGS};
 use crate::line::DopplerWidth;
 use crate::line::{absorption_cross_section, emission_per_particle};
 use crate::transfer::mean_transmission;
+
+/// Integrates one observer channel, $F_\nu=\sum_i I_{\nu,i}A_i/d^2$.
+/// Each ray supplies its emergent specific intensity in
+/// $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$ and effective projected
+/// area in $\mathrm{cm^2}$, in that order. For $N$ equally weighted disk
+/// samplings, supply $A_i/N$. Include a separately traced direct stellar
+/// contribution once, with its full projected area.
+///
+/// Supply distance in $\mathrm{cm}$. The result is in
+/// $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}}$.
+///
+/// # Errors
+///
+/// Requires positive finite distance, nonnegative finite intensities and areas,
+/// and representable flux density.
+pub fn flux_density(rays: &[(f64, f64)], distance_cm: f64) -> Result<f64> {
+    ensure!(
+        distance_cm.is_finite() && distance_cm > 0.0,
+        "invalid observer distance"
+    );
+    let mut flux = 0.0;
+    for &(intensity, area) in rays {
+        ensure!(
+            intensity.is_finite() && intensity >= 0.0 && area.is_finite() && area >= 0.0,
+            "invalid ray intensity or projected area"
+        );
+        if intensity > 0.0 && area > 0.0 {
+            let scaled_intensity = intensity / distance_cm;
+            let scaled_area = area / distance_cm;
+            flux = if scaled_intensity.is_normal() && scaled_area.is_normal() {
+                scaled_intensity.mul_add(scaled_area, flux)
+            } else {
+                flux + (intensity.ln() + area.ln() - 2.0 * distance_cm.ln()).exp()
+            };
+        }
+    }
+    ensure!(flux.is_finite(), "unrepresentable flux density");
+    Ok(flux)
+}
 
 /// Homogeneous-source observables for one transition.
 pub struct LineObservables {
