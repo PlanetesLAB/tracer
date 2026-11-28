@@ -1,4 +1,6 @@
-//! Uniform spatial sampling of a ray segment with a changing projected velocity.
+//! Spatial sampling of a ray segment with a changing projected velocity.
+
+use std::iter::once;
 
 use anyhow::Result;
 use anyhow::ensure;
@@ -62,4 +64,54 @@ pub fn uniform_velocity_subdivision(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let bins = count as u32;
     Ok((0..bins).map(move |i| ((f64::from(i) + 0.5) / count, step)))
+}
+
+/// Returns fractional positions along a ray segment for a single observer channel.
+/// The projected velocity varies linearly between the endpoints. Channel and
+/// projected velocities use the same sign convention and units ($\mathrm{cm\,s^{-1}}$).
+///
+/// With $b$ the arithmetic mean of the endpoint Doppler widths, refinement
+/// requires $|\Delta v|>b/6$. Within three widths of resonance the sampling
+/// interval corresponds to $b/5$ in velocity. The grid is clipped to the
+/// segment, always retaining both endpoints. Adjacent positions bound one
+/// transfer step; interpolate local quantities at each position.
+///
+/// # Errors
+///
+/// Requires finite velocities and a representable projected velocity difference.
+pub fn resonance_subdivision(
+    entrance_velocity: f64,
+    exit_velocity: f64,
+    channel_velocity: f64,
+    entrance_width: DopplerWidth,
+    exit_width: DopplerWidth,
+) -> Result<impl Iterator<Item = f64>> {
+    let span = exit_velocity - entrance_velocity;
+    ensure!(
+        span.is_finite() && channel_velocity.is_finite(),
+        "invalid resonance velocity"
+    );
+    let width = entrance_width.b().midpoint(exit_width.b());
+    let (centre, scale) = if span.abs() / width > 1.0 / 6.0 {
+        (
+            (channel_velocity - entrance_velocity) / span,
+            width / span.abs(),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let overlaps = scale > 0.0 && centre + 3.0 * scale > 0.0 && centre - 3.0 * scale < 1.0;
+    let count = if overlaps { 31 } else { 0 };
+    let mut previous = 0.0;
+    let interior = (0..count).filter_map(move |i| {
+        let offset = (f64::from(i) - 15.0) / 5.0;
+        let position = offset.mul_add(scale, centre);
+        if position > previous && position < 1.0 {
+            previous = position;
+            Some(position)
+        } else {
+            None
+        }
+    });
+    Ok(once(0.0).chain(interior).chain(once(1.0)))
 }
