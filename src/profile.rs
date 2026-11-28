@@ -8,7 +8,7 @@ use codata::aliases::C_CGS;
 
 use crate::continuum::ContinuumSample;
 use crate::line::{DopplerWidth, LineCoefficients};
-use crate::transfer::constant_segment;
+use crate::transfer::{constant_segment, transmitted_intensity};
 
 /// Peak-normalized profile evaluated directly or sampled on a uniform grid.
 #[derive(Default)]
@@ -299,4 +299,45 @@ pub fn trace_blended_lines(
             segment.length,
         )
     })
+}
+
+/// Returns the direct stellar intensity reaching the observer in one channel.
+/// Supply foreground segments and a channel velocity in $\mathrm{cm\,s^{-1}}$.
+/// The result is $I_{\nu,\star}\exp(-\tau_\nu)$, where
+/// $\tau_\nu=\sum_k(\alpha_{\rm dust}+\alpha_{\nu,\rm lines})_k\Delta s_k$.
+/// Foreground emission is excluded.
+///
+/// # Errors
+///
+/// Requires nonnegative finite incident intensity, dust extinction and segment
+/// lengths, finite velocities, valid blend components and representable output.
+pub fn transmit_stellar_spectrum(
+    incident: f64,
+    channel_velocity: f64,
+    segments: &[BlendedLineSegment<'_>],
+    profile: &GaussianProfile,
+) -> Result<f64> {
+    ensure!(
+        channel_velocity.is_finite() && incident.is_finite() && incident >= 0.0,
+        "invalid channel velocity or incident intensity"
+    );
+    let mut tau = 0.0;
+    for segment in segments {
+        let dust = segment.continuum.extinction;
+        ensure!(
+            dust.is_finite() && dust >= 0.0 && segment.length.is_finite() && segment.length >= 0.0,
+            "invalid dust extinction or segment length"
+        );
+        let line = profile.blended_coefficients(
+            segment.components,
+            channel_velocity,
+            segment.projected_velocity,
+        )?;
+        let absorption = dust + line.absorption;
+        ensure!(absorption.is_finite(), "nonfinite total absorption");
+        tau = absorption.mul_add(segment.length, tau);
+    }
+    let transmitted = transmitted_intensity(incident, tau);
+    ensure!(transmitted.is_finite(), "unrepresentable stellar intensity");
+    Ok(transmitted)
 }

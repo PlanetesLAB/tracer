@@ -14,6 +14,17 @@ pub(crate) fn mean_transmission(tau: f64) -> f64 {
     }
 }
 
+pub(crate) fn transmitted_intensity(incident: f64, tau: f64) -> f64 {
+    if incident == 0.0 {
+        0.0
+    } else if tau.abs() > 700.0 {
+        // The transmission factor alone may overflow or underflow.
+        (incident.ln() - tau).exp()
+    } else {
+        incident * (-tau).exp()
+    }
+}
+
 /// Advances specific intensity through one segment with constant coefficients.
 /// Apply segments in propagation order, starting at the incident boundary.
 /// Supply emissivity $j_\nu$ in $\mathrm{erg\,s^{-1}\,cm^{-3}\,Hz^{-1}\,sr^{-1}}$, signed net
@@ -45,14 +56,7 @@ pub fn constant_segment(
     }
 
     let tau = absorption * length;
-    let transmitted = if incident == 0.0 {
-        0.0
-    } else if tau.abs() > 700.0 {
-        // The transmission factor alone may overflow or underflow.
-        (incident.ln() - tau).exp()
-    } else {
-        incident * (-tau).exp()
-    };
+    let transmitted = transmitted_intensity(incident, tau);
     let emitted = if emissivity == 0.0 {
         0.0
     } else if tau < -700.0 {
