@@ -1,4 +1,4 @@
-//! Doppler-shifted emission and absorption of an isolated Gaussian line.
+//! Doppler-shifted emission and absorption of isolated and blended Gaussian lines.
 
 use anyhow::Result;
 use anyhow::ensure;
@@ -18,6 +18,14 @@ pub enum GaussianProfile {
 pub struct GaussianTable {
     spacing: f64,
     samples: Vec<f64>,
+}
+
+/// One transition contributing to a blend in a single cell.
+pub struct BlendComponent {
+    pub centre: LineCoefficients,
+    pub width: DopplerWidth,
+    /// Rest-line offset $c(\nu_i-\nu_{\rm ref})/\nu_{\rm ref}$ in $\mathrm{cm\,s^{-1}}$.
+    pub velocity_offset: f64,
 }
 
 impl GaussianProfile {
@@ -79,6 +87,45 @@ impl GaussianProfile {
             emissivity: factor * centre.emissivity,
             absorption: factor * centre.absorption,
         })
+    }
+
+    /// Sums line emissivity and signed absorption in one observer channel.
+    /// Channel and projected gas velocities are in $\mathrm{cm\,s^{-1}}$,
+    /// positive toward the observer. Each profile is centred at
+    /// $v_{\rm gas}+\Delta v_i$. An empty blend contributes zero to both sums.
+    ///
+    /// # Errors
+    ///
+    /// Requires finite velocities and sums and valid line-centre coefficients.
+    pub fn blended_coefficients(
+        &self,
+        components: &[BlendComponent],
+        channel_velocity: f64,
+        projected_gas_velocity: f64,
+    ) -> Result<LineCoefficients> {
+        ensure!(
+            channel_velocity.is_finite() && projected_gas_velocity.is_finite(),
+            "invalid line velocity"
+        );
+        let mut total = LineCoefficients {
+            emissivity: 0.0,
+            absorption: 0.0,
+        };
+        for component in components {
+            let line = self.coefficients(
+                &component.centre,
+                component.width,
+                channel_velocity,
+                projected_gas_velocity + component.velocity_offset,
+            )?;
+            total.emissivity += line.emissivity;
+            total.absorption += line.absorption;
+        }
+        ensure!(
+            total.emissivity.is_finite() && total.absorption.is_finite(),
+            "nonfinite blended line coefficients"
+        );
+        Ok(total)
     }
 }
 
