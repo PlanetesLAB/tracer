@@ -72,6 +72,43 @@ pub fn flux_density(rays: &[(f64, f64)], distance_cm: f64) -> Result<f64> {
     Ok(flux)
 }
 
+/// Integrates the continuum-subtracted flux density over frequency.
+/// Supply each channel as $(F_\nu,F_{\nu,\mathrm{cont}},\Delta\nu)$, with
+/// both flux densities in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}}$ and the width in Hz.
+/// The result is in $\mathrm{erg\,s^{-1}\,cm^{-2}}$ and is negative for net absorption.
+/// An empty spectrum gives zero.
+///
+/// # Errors
+///
+/// Requires nonnegative finite flux densities, positive finite widths, and
+/// representable channel contributions and sums.
+pub fn integrated_line_flux(channels: &[(f64, f64, f64)]) -> Result<f64> {
+    let mut sum: f64 = 0.0;
+    let mut correction = 0.0;
+    for &(total, continuum, width_hz) in channels {
+        ensure!(
+            total.is_finite() && total >= 0.0 && continuum.is_finite() && continuum >= 0.0,
+            "invalid channel flux density"
+        );
+        ensure!(
+            width_hz.is_finite() && width_hz > 0.0,
+            "invalid channel frequency width"
+        );
+        let contribution = (total - continuum) * width_hz;
+        let next = sum + contribution;
+        // Preserve weak channels when stronger emission and absorption cancel.
+        correction += if sum.abs() >= contribution.abs() {
+            (sum - next) + contribution
+        } else {
+            (contribution - next) + sum
+        };
+        sum = next;
+    }
+    let flux = sum + correction;
+    ensure!(flux.is_finite(), "unrepresentable integrated line flux");
+    Ok(flux)
+}
+
 /// Homogeneous-source observables for one transition.
 pub struct LineObservables {
     /// Excitation temperature in K. Equal populations per substate give infinity.
