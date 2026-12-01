@@ -3,8 +3,8 @@
 use anyhow::Result;
 use anyhow::{bail, ensure};
 use planetes_ext::types::{RMatrix, RVector};
+use spectre::database::Level;
 
-use crate::collision::Level;
 use crate::equilibrium::RadiativeTransition;
 use crate::equilibrium::optically_thin_populations;
 use crate::escape::EscapeGeometry;
@@ -52,7 +52,7 @@ pub fn trapped_populations(
     for line in lines {
         let upper = &levels[line.upper];
         let lower = &levels[line.lower];
-        let gap = upper.wavenumber - lower.wavenumber;
+        let gap = upper.energy.as_wavenumber_cm_inv() - lower.energy.as_wavenumber_cm_inv();
         // Opacity per unit population difference, integrated over the column.
         let opacity = column * absorption_cross_section(gap.recip(), line.einstein_a, width);
         let ratio = upper.weight / lower.weight;

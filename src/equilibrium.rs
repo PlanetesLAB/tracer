@@ -5,8 +5,8 @@ use anyhow::Result;
 use anyhow::ensure;
 use ndarray_linalg::{FactorizeInto, Solve};
 use planetes_ext::types::{RMatrix, RVector};
+use spectre::database::Level;
 
-use crate::collision::Level;
 use crate::collision::check_levels;
 
 /// Radiative transition with a prescribed background at its line frequency.
@@ -54,7 +54,10 @@ pub fn optically_thin_populations(
     for line in lines {
         let (u, l) = (line.upper, line.lower);
         ensure!(
-            u < n && l < n && levels[u].wavenumber > levels[l].wavenumber,
+            u < n
+                && l < n
+                && levels[u].energy.as_wavenumber_cm_inv()
+                    > levels[l].energy.as_wavenumber_cm_inv(),
             "invalid radiative transition {u} -> {l}"
         );
         let photons = line.photon_occupation;

@@ -6,8 +6,8 @@ use anyhow::Result;
 use anyhow::ensure;
 use codata::aliases::{C_CGS, H_CGS};
 use planetes_ext::physics::doppler_b;
+use spectre::database::Level;
 
-use crate::collision::Level;
 use crate::collision::{check_levels, check_temperature};
 
 /// Fractional LTE populations, in input level order, at the supplied temperature.
@@ -22,12 +22,12 @@ pub fn lte_populations(levels: &[Level], temperature_k: f64) -> Result<Vec<f64>>
     check_levels(levels)?;
     let ground = levels
         .iter()
-        .map(|level| level.wavenumber)
+        .map(|level| level.energy.as_wavenumber_cm_inv())
         .fold(f64::INFINITY, f64::min);
     let mut populations: Vec<_> = levels
         .iter()
         .map(|level| {
-            let gap = level.wavenumber - ground;
+            let gap = level.energy.as_wavenumber_cm_inv() - ground;
             level.weight.ln() - gap * codata::SECOND_RADIATION_CONSTANT_CGS / temperature_k
         })
         .collect();

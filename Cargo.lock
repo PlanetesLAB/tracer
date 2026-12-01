@@ -345,6 +345,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spectre"
+version = "0.7.0"
+source = "git+https://github.com/PlanetesLAB/spectre.git?tag=v0.7.0#4cb83cbc52348f72cce7aaa92631cde2d1677329"
+dependencies = [
+ "codata",
+ "thiserror",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -394,6 +403,7 @@ dependencies = [
  "codata",
  "ndarray-linalg",
  "planetes-ext",
+ "spectre",
 ]
 
 [[package]]

@@ -4,20 +4,15 @@ use anyhow::Result;
 use anyhow::ensure;
 use planetes_ext::interp::linear;
 use planetes_ext::types::RMatrix;
-
-/// A molecular level, indexed by its position in the supplied level list.
-pub struct Level {
-    /// Term energy $E/(hc)$ in $\mathrm{cm^{-1}}$. An arbitrary common zero is allowed.
-    pub wavenumber: f64,
-    /// Statistical weight (degeneracy).
-    pub weight: f64,
-}
+use spectre::database::Level;
 
 pub(crate) fn check_levels(levels: &[Level]) -> Result<()> {
     ensure!(!levels.is_empty(), "empty level list");
     for level in levels {
         ensure!(
-            level.wavenumber.is_finite() && level.weight.is_finite() && level.weight > 0.0,
+            level.energy.as_wavenumber_cm_inv().is_finite()
+                && level.weight.is_finite()
+                && level.weight > 0.0,
             "invalid level energy or weight"
         );
     }
@@ -107,7 +102,8 @@ pub fn collision_rates(
                 u < levels.len()
                     && l < levels.len()
                     && u != l
-                    && levels[u].wavenumber >= levels[l].wavenumber,
+                    && levels[u].energy.as_wavenumber_cm_inv()
+                        >= levels[l].energy.as_wavenumber_cm_inv(),
                 "invalid downward transition {u} -> {l}"
             );
             let k = transition.coefficients;
@@ -117,7 +113,8 @@ pub fn collision_rates(
             );
             let downward = collider.density * linear(temperature_k, grid, k);
             let gap_k = codata::SECOND_RADIATION_CONSTANT_CGS
-                * (levels[u].wavenumber - levels[l].wavenumber);
+                * (levels[u].energy.as_wavenumber_cm_inv()
+                    - levels[l].energy.as_wavenumber_cm_inv());
             rates[[u, l]] += downward;
             rates[[l, u]] +=
                 downward * (levels[u].weight / levels[l].weight) * (-gap_k / temperature_k).exp();
