@@ -52,6 +52,25 @@ pub fn frequency_passband(
     Ok((frequencies, weight))
 }
 
+/// Maps a unit uniform draw $u\in[0,1)$ to $v_{\rm centre}+(u-1/2)\Delta v$.
+/// The centre, full channel width $\Delta v$, and result are in
+/// $\mathrm{cm\,s^{-1}}$. Use the same sampled velocity along the entire ray.
+///
+/// # Errors
+///
+/// Requires a finite centre, positive finite width, a draw in $[0,1)$,
+/// and a finite sampled velocity.
+pub fn sample_channel_velocity(centre_cm_s: f64, width_cm_s: f64, unit_sample: f64) -> Result<f64> {
+    ensure!(
+        centre_cm_s.is_finite() && width_cm_s.is_finite() && width_cm_s > 0.0,
+        "invalid channel centre or width"
+    );
+    ensure!((0.0..1.0).contains(&unit_sample), "invalid unit sample");
+    let velocity = (unit_sample - 0.5).mul_add(width_cm_s, centre_cm_s);
+    ensure!(velocity.is_finite(), "unrepresentable sampled velocity");
+    Ok(velocity)
+}
+
 /// Returns the channel wavelength $\lambda=\lambda_0\sqrt{(c-v)/(c+v)}$
 /// in the same unit as the rest wavelength. Supply the channel velocity
 /// in $\mathrm{cm\,s^{-1}}$, positive toward the observer.
