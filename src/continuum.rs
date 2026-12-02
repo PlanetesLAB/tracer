@@ -4,6 +4,8 @@ use anyhow::Result;
 use anyhow::ensure;
 use planetes_ext::interp::linear;
 
+use crate::transfer::transmitted_intensity;
+
 fn check_wavelength(lower: f64, upper: f64, wavelength: f64) -> Result<()> {
     ensure!(
         lower > 0.0 && upper.is_finite() && lower < upper && (lower..=upper).contains(&wavelength),
@@ -156,5 +158,63 @@ impl ContinuumSample {
                 .source_function
                 .mul_add(w_left, right.source_function * w_right),
         })
+    }
+}
+
+/// Cached dust transmission and emission for a uniform segment at one wavelength.
+#[derive(Clone, Copy, Debug)]
+pub struct ContinuumSegment {
+    optical_depth: f64,
+    transmission: f64,
+    emitted: f64,
+}
+
+impl ContinuumSegment {
+    /// Precomputes the formal solution using path length in $\mathrm{cm}$.
+    ///
+    /// # Errors
+    ///
+    /// Requires a valid continuum sample and a nonnegative finite length.
+    pub fn new(sample: ContinuumSample, length_cm: f64) -> Result<Self> {
+        sample.validate()?;
+        ensure!(
+            length_cm.is_finite() && length_cm >= 0.0,
+            "invalid continuum segment length"
+        );
+        let optical_depth = sample.extinction * length_cm;
+        let emitted =
+            if sample.source_function == 0.0 || sample.extinction == 0.0 || length_cm == 0.0 {
+                0.0
+            } else if optical_depth < f64::MIN_POSITIVE {
+                // In this thin limit, the emissivity times length can survive optical-depth underflow.
+                (sample.source_function.ln() + sample.extinction.ln() + length_cm.ln()).exp()
+            } else {
+                sample.source_function * -(-optical_depth).exp_m1()
+            };
+        Ok(Self {
+            optical_depth,
+            transmission: (-optical_depth).exp(),
+            emitted,
+        })
+    }
+
+    /// Applies $I_{\mathrm{out}}=I_{\mathrm{in}}\exp(-\tau)+I_{\mathrm{emit}}$.
+    /// The incident and returned specific intensities use the source function's units.
+    ///
+    /// # Errors
+    ///
+    /// Requires a nonnegative finite incident intensity and a finite result.
+    pub fn advance(self, incident: f64) -> Result<f64> {
+        ensure!(
+            incident.is_finite() && incident >= 0.0,
+            "invalid incident continuum intensity"
+        );
+        let outgoing = if self.transmission.is_normal() {
+            incident.mul_add(self.transmission, self.emitted)
+        } else {
+            transmitted_intensity(incident, self.optical_depth) + self.emitted
+        };
+        ensure!(outgoing.is_finite(), "unrepresentable continuum intensity");
+        Ok(outgoing)
     }
 }
