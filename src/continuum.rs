@@ -1,4 +1,4 @@
-//! Dust and incident stellar continuum at the wavelength of a line.
+//! Dust continuum and incident radiation at line wavelengths and frequencies.
 
 use anyhow::Result;
 use anyhow::ensure;
@@ -52,6 +52,64 @@ pub fn interpolate_stellar_spectrum(endpoints: [(f64, f64); 2], wavelength: f64)
         &[left.ln(), right.ln()],
     )
     .exp())
+}
+
+/// Resamples a boundary spectrum linearly in frequency.
+/// Both frequency arrays are in Hz. Values are returned in channel order and
+/// retain the input spectral units. Tabulated nodes are preserved exactly,
+/// and channels strictly outside the table receive zero.
+///
+/// # Errors
+///
+/// Requires a nonempty, strictly increasing grid of positive finite frequencies,
+/// one nonnegative finite spectral value per grid point, and positive finite
+/// channel frequencies.
+pub fn interpolate_boundary_spectrum(
+    frequencies_hz: &[f64],
+    spectrum: &[f64],
+    channel_frequencies_hz: &[f64],
+) -> Result<Vec<f64>> {
+    ensure!(
+        !frequencies_hz.is_empty()
+            && frequencies_hz.len() == spectrum.len()
+            && frequencies_hz.iter().all(|f| f.is_finite() && *f > 0.0)
+            && frequencies_hz.windows(2).all(|pair| pair[0] < pair[1]),
+        "invalid boundary spectrum frequency grid"
+    );
+    ensure!(
+        spectrum
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0),
+        "invalid boundary spectrum value"
+    );
+    ensure!(
+        channel_frequencies_hz
+            .iter()
+            .all(|f| f.is_finite() && *f > 0.0),
+        "invalid channel frequency"
+    );
+    Ok(channel_frequencies_hz
+        .iter()
+        .map(
+            |frequency| match frequencies_hz.binary_search_by(|f| f.total_cmp(frequency)) {
+                Ok(index) => spectrum[index],
+                Err(upper) if upper > 0 && upper < spectrum.len() => {
+                    let lower = upper - 1;
+                    let span = frequencies_hz[upper] - frequencies_hz[lower];
+                    let from_lower = frequency - frequencies_hz[lower];
+                    let from_upper = frequencies_hz[upper] - frequency;
+                    if from_lower <= from_upper {
+                        (from_lower / span)
+                            .mul_add(spectrum[upper] - spectrum[lower], spectrum[lower])
+                    } else {
+                        (from_upper / span)
+                            .mul_add(spectrum[lower] - spectrum[upper], spectrum[upper])
+                    }
+                }
+                Err(_) => 0.0,
+            },
+        )
+        .collect())
 }
 
 /// Local dust extinction and total continuum source function.
