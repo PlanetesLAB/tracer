@@ -279,6 +279,38 @@ pub fn trace_blended_lines(
     segments: &[BlendedLineSegment<'_>],
     profile: &GaussianProfile,
 ) -> Result<f64> {
+    trace_blended_ray(incident, channel_velocity, segments, profile, 1.0)
+}
+
+/// Returns the mean emergent intensity of two mirror-symmetric rays in one channel.
+/// The rays share the incident intensity, segment lengths, dust, and line
+/// coefficients. The first sample uses the supplied projected gas velocities.
+/// The second reverses the gas velocities and retains each rest-line offset.
+/// Supply both velocity samples in $\mathrm{cm\,s^{-1}}$ within the same
+/// nominal channel and the segments in propagation order.
+///
+/// # Errors
+///
+/// Propagates the input and transfer errors of [trace_blended_lines] for either ray.
+pub fn trace_mirrored_blended_lines(
+    incident: f64,
+    channel_velocities: [f64; 2],
+    segments: &[BlendedLineSegment<'_>],
+    profile: &GaussianProfile,
+) -> Result<f64> {
+    let [direct, reflected] = channel_velocities;
+    let direct = trace_blended_ray(incident, direct, segments, profile, 1.0)?;
+    let reflected = trace_blended_ray(incident, reflected, segments, profile, -1.0)?;
+    Ok(direct.midpoint(reflected))
+}
+
+fn trace_blended_ray(
+    incident: f64,
+    channel_velocity: f64,
+    segments: &[BlendedLineSegment<'_>],
+    profile: &GaussianProfile,
+    velocity_sign: f64,
+) -> Result<f64> {
     ensure!(
         channel_velocity.is_finite() && incident.is_finite() && incident >= 0.0,
         "invalid channel velocity or incident intensity"
@@ -289,7 +321,7 @@ pub fn trace_blended_lines(
         let line = profile.blended_coefficients(
             segment.components,
             channel_velocity,
-            segment.projected_velocity,
+            velocity_sign * segment.projected_velocity,
         )?;
         constant_segment(
             intensity,
