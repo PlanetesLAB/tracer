@@ -83,30 +83,83 @@ pub fn flux_density(rays: &[(f64, f64)], distance_cm: f64) -> Result<f64> {
 /// Requires nonnegative finite flux densities, positive finite widths, and
 /// representable channel contributions and sums.
 pub fn integrated_line_flux(channels: &[(f64, f64, f64)]) -> Result<f64> {
-    let mut sum: f64 = 0.0;
-    let mut correction = 0.0;
+    let mut sum = CompensatedSum::default();
     for &(total, continuum, width_hz) in channels {
-        ensure!(
-            total.is_finite() && total >= 0.0 && continuum.is_finite() && continuum >= 0.0,
-            "invalid channel flux density"
-        );
-        ensure!(
-            width_hz.is_finite() && width_hz > 0.0,
-            "invalid channel frequency width"
-        );
-        let contribution = (total - continuum) * width_hz;
-        let next = sum + contribution;
-        // Preserve weak channels when stronger emission and absorption cancel.
-        correction += if sum.abs() >= contribution.abs() {
-            (sum - next) + contribution
-        } else {
-            (contribution - next) + sum
-        };
-        sum = next;
+        sum.add(line_flux_contribution(total, continuum, width_hz)?);
     }
-    let flux = sum + correction;
-    ensure!(flux.is_finite(), "unrepresentable integrated line flux");
-    Ok(flux)
+    sum.finish("unrepresentable integrated line flux")
+}
+
+/// Returns the signed wavelength centroid of a continuum-subtracted line.
+/// Supply each channel as $(\lambda,F_\nu,F_{\nu,\mathrm{cont}},\Delta\nu)$,
+/// with the same flux density and width units as in [integrated_line_flux].
+/// The centroid uses weights $(F_\nu-F_{\nu,\mathrm{cont}})\Delta\nu$ and
+/// shares the input wavelength unit. Mixed emission and absorption can place
+/// it outside the sampled interval. Returns None when the net flux is zero.
+///
+/// # Errors
+///
+/// Requires positive finite wavelengths, valid flux densities and widths,
+/// and representable channel contributions, moments and centroid.
+pub fn line_centroid(channels: &[(f64, f64, f64, f64)]) -> Result<Option<f64>> {
+    let Some(&(origin, ..)) = channels.first() else {
+        return Ok(None);
+    };
+    let mut flux = CompensatedSum::default();
+    let mut moment = CompensatedSum::default();
+    for &(wavelength, total, continuum, width_hz) in channels {
+        ensure!(
+            wavelength.is_finite() && wavelength > 0.0,
+            "invalid channel wavelength"
+        );
+        let contribution = line_flux_contribution(total, continuum, width_hz)?;
+        flux.add(contribution);
+        moment.add((wavelength - origin) * contribution);
+    }
+    let flux = flux.finish("unrepresentable integrated line flux")?;
+    if flux == 0.0 {
+        return Ok(None);
+    }
+    let centroid = origin + moment.finish("unrepresentable line moment")? / flux;
+    ensure!(centroid.is_finite(), "unrepresentable line centroid");
+    Ok(Some(centroid))
+}
+
+fn line_flux_contribution(total: f64, continuum: f64, width_hz: f64) -> Result<f64> {
+    ensure!(
+        total.is_finite() && total >= 0.0 && continuum.is_finite() && continuum >= 0.0,
+        "invalid channel flux density"
+    );
+    ensure!(
+        width_hz.is_finite() && width_hz > 0.0,
+        "invalid channel frequency width"
+    );
+    Ok((total - continuum) * width_hz)
+}
+
+#[derive(Default)]
+struct CompensatedSum {
+    sum: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    fn add(&mut self, contribution: f64) {
+        let next = self.sum + contribution;
+        // Preserve weak channels when stronger emission and absorption cancel.
+        self.correction += if self.sum.abs() >= contribution.abs() {
+            (self.sum - next) + contribution
+        } else {
+            (contribution - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    fn finish(self, error: &str) -> Result<f64> {
+        let result = self.sum + self.correction;
+        ensure!(result.is_finite(), "{error}");
+        Ok(result)
+    }
 }
 
 /// Homogeneous-source observables for one transition.
