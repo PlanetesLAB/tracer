@@ -10,6 +10,48 @@ use crate::line::DopplerWidth;
 use crate::line::{absorption_cross_section, emission_per_particle};
 use crate::transfer::mean_transmission;
 
+/// Returns ascending frequency samples and their common integration weight, in Hz.
+/// The samples span $\nu_0 \pm \nu_0 V/c$ using the first-order Doppler relation,
+/// where $V$ is the velocity half-width in $\mathrm{cm\,s^{-1}}$.
+/// Both endpoints are included and receive the same weight as interior samples.
+///
+/// # Errors
+///
+/// Requires a positive finite rest frequency, $0<V<c$, at least two points,
+/// and distinct, positive, representable frequencies and weight.
+pub fn frequency_passband(
+    rest_frequency_hz: f64,
+    velocity_half_width_cm_s: f64,
+    points: u32,
+) -> Result<(Vec<f64>, f64)> {
+    ensure!(
+        rest_frequency_hz.is_finite() && rest_frequency_hz > 0.0,
+        "invalid rest frequency"
+    );
+    ensure!(
+        velocity_half_width_cm_s > 0.0 && velocity_half_width_cm_s < C_CGS && points >= 2,
+        "invalid passband half-width or sample count"
+    );
+    let half_intervals = 0.5 * f64::from(points - 1);
+    let half_span = rest_frequency_hz * (velocity_half_width_cm_s / C_CGS);
+    let weight = half_span / half_intervals;
+    ensure!(
+        weight.is_finite() && weight > 0.0,
+        "unrepresentable passband weight"
+    );
+    let mut frequencies = Vec::new();
+    frequencies.try_reserve_exact(usize::try_from(points)?)?;
+    for i in 0..points {
+        let frequency = (f64::from(i) - half_intervals).mul_add(weight, rest_frequency_hz);
+        ensure!(
+            frequency.is_finite() && frequency > *frequencies.last().unwrap_or(&0.0),
+            "unrepresentable passband frequency grid"
+        );
+        frequencies.push(frequency);
+    }
+    Ok((frequencies, weight))
+}
+
 /// Returns the channel wavelength $\lambda=\lambda_0\sqrt{(c-v)/(c+v)}$
 /// in the same unit as the rest wavelength. Supply the channel velocity
 /// in $\mathrm{cm\,s^{-1}}$, positive toward the observer.
