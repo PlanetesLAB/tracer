@@ -6,7 +6,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use codata::aliases::C_CGS;
 
-use crate::continuum::ContinuumSample;
+use crate::continuum::{ContinuumSample, ContinuumSegment};
 use crate::line::{DopplerWidth, LineCoefficients};
 use crate::transfer::{constant_segment, transmitted_intensity};
 
@@ -265,6 +265,56 @@ pub struct BlendedLineSegment<'a> {
     pub length: f64,
 }
 
+/// A blended ray with cached continuum transfer for each segment.
+/// Reuse it across channels that share the same continuum samples.
+pub struct BlendedRay<'a> {
+    segments: &'a [BlendedLineSegment<'a>],
+    continuum: Vec<ContinuumSegment>,
+}
+
+impl<'a> BlendedRay<'a> {
+    /// Precomputes dust-only transfer. Supply segments in propagation order,
+    /// starting at the incident boundary.
+    ///
+    /// # Errors
+    ///
+    /// Requires valid continuum samples and nonnegative finite lengths.
+    pub fn new(segments: &'a [BlendedLineSegment<'a>]) -> Result<Self> {
+        let continuum = segments
+            .iter()
+            .map(|segment| ContinuumSegment::new(segment.continuum, segment.length))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            segments,
+            continuum,
+        })
+    }
+
+    /// Returns total emergent specific intensity at one channel velocity in
+    /// $\mathrm{cm\,s^{-1}}$. Uses cached continuum transfer where the summed
+    /// line emissivity and absorption both vanish.
+    ///
+    /// # Errors
+    ///
+    /// Requires finite channel and gas velocities, a nonnegative finite
+    /// incident intensity, valid line components, and representable transfer.
+    pub fn trace(
+        &self,
+        incident: f64,
+        channel_velocity: f64,
+        profile: &GaussianProfile,
+    ) -> Result<f64> {
+        trace_blended_ray(
+            incident,
+            channel_velocity,
+            self.segments,
+            profile,
+            1.0,
+            Some(&self.continuum),
+        )
+    }
+}
+
 /// Returns total emergent specific intensity at one channel velocity in
 /// $\mathrm{cm\,s^{-1}}$. Supply segments in propagation order, starting at
 /// the incident boundary. An empty component list gives dust-only transfer.
@@ -279,7 +329,7 @@ pub fn trace_blended_lines(
     segments: &[BlendedLineSegment<'_>],
     profile: &GaussianProfile,
 ) -> Result<f64> {
-    trace_blended_ray(incident, channel_velocity, segments, profile, 1.0)
+    trace_blended_ray(incident, channel_velocity, segments, profile, 1.0, None)
 }
 
 /// Returns the mean emergent intensity of two mirror-symmetric rays in one channel.
@@ -299,8 +349,8 @@ pub fn trace_mirrored_blended_lines(
     profile: &GaussianProfile,
 ) -> Result<f64> {
     let [direct, reflected] = channel_velocities;
-    let direct = trace_blended_ray(incident, direct, segments, profile, 1.0)?;
-    let reflected = trace_blended_ray(incident, reflected, segments, profile, -1.0)?;
+    let direct = trace_blended_ray(incident, direct, segments, profile, 1.0, None)?;
+    let reflected = trace_blended_ray(incident, reflected, segments, profile, -1.0, None)?;
     Ok(direct.midpoint(reflected))
 }
 
@@ -310,27 +360,39 @@ fn trace_blended_ray(
     segments: &[BlendedLineSegment<'_>],
     profile: &GaussianProfile,
     velocity_sign: f64,
+    continuum_cache: Option<&[ContinuumSegment]>,
 ) -> Result<f64> {
     ensure!(
         channel_velocity.is_finite() && incident.is_finite() && incident >= 0.0,
         "invalid channel velocity or incident intensity"
     );
-    segments.iter().try_fold(incident, |intensity, segment| {
+    let mut intensity = incident;
+    for (index, segment) in segments.iter().enumerate() {
         let dust = segment.continuum;
-        dust.validate()?;
+        if continuum_cache.is_none() {
+            dust.validate()?;
+        }
         let line = profile.blended_coefficients(
             segment.components,
             channel_velocity,
             velocity_sign * segment.projected_velocity,
         )?;
-        constant_segment(
-            intensity,
-            dust.extinction
-                .mul_add(dust.source_function, line.emissivity),
-            dust.extinction + line.absorption,
-            segment.length,
-        )
-    })
+        intensity = if let Some(cache) = continuum_cache
+            && line.emissivity == 0.0
+            && line.absorption == 0.0
+        {
+            cache[index].advance(intensity)?
+        } else {
+            constant_segment(
+                intensity,
+                dust.extinction
+                    .mul_add(dust.source_function, line.emissivity),
+                dust.extinction + line.absorption,
+                segment.length,
+            )?
+        };
+    }
+    Ok(intensity)
 }
 
 /// Returns the direct stellar intensity reaching the observer in one channel.
