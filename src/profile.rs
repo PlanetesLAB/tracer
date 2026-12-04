@@ -149,12 +149,7 @@ impl GaussianProfile {
             channel_velocity.is_finite() && projected_gas_velocity.is_finite(),
             "invalid line velocity"
         );
-        ensure!(
-            centre.emissivity.is_finite()
-                && centre.emissivity >= 0.0
-                && centre.absorption.is_finite(),
-            "invalid line-centre coefficients"
-        );
+        centre.validate()?;
         let offset = (channel_velocity - projected_gas_velocity) / width.b();
         let factor = match self {
             Self::Analytic => (-offset.powi(2)).exp(),
@@ -265,16 +260,18 @@ pub struct BlendedLineSegment<'a> {
     pub length: f64,
 }
 
-/// A blended ray with cached continuum transfer for each segment.
+/// A blended ray with precomputed continuum transfer for each segment.
 /// Reuse it across channels that share the same continuum samples.
 pub struct BlendedRay<'a> {
     segments: &'a [BlendedLineSegment<'a>],
     continuum: Vec<ContinuumSegment>,
+    velocity_bounds: Option<([f64; 2], f64)>,
 }
 
 impl<'a> BlendedRay<'a> {
-    /// Precomputes dust-only transfer. Supply segments in propagation order,
-    /// starting at the incident boundary.
+    /// Precomputes dust-only transfer and bounds on the projected line centres
+    /// and Doppler widths. Supply segments in propagation order, starting at
+    /// the incident boundary.
     ///
     /// # Errors
     ///
@@ -287,12 +284,33 @@ impl<'a> BlendedRay<'a> {
         Ok(Self {
             segments,
             continuum,
+            velocity_bounds: Self::velocity_bounds(segments),
         })
     }
 
+    fn velocity_bounds(segments: &[BlendedLineSegment<'_>]) -> Option<([f64; 2], f64)> {
+        let (mut min, mut max, mut max_width) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+        for segment in segments {
+            if !segment.projected_velocity.is_finite() {
+                return None;
+            }
+            for component in segment.components {
+                let centre = segment.projected_velocity + component.velocity_offset;
+                if !centre.is_finite() || component.centre.validate().is_err() {
+                    return None;
+                }
+                min = min.min(centre);
+                max = max.max(centre);
+                max_width = max_width.max(component.width.b());
+            }
+        }
+        (max_width > 0.0).then_some(([min, max], max_width))
+    }
+
     /// Returns total emergent specific intensity at one channel velocity in
-    /// $\mathrm{cm\,s^{-1}}$. Uses cached continuum transfer where the summed
-    /// line emissivity and absorption both vanish.
+    /// $\mathrm{cm\,s^{-1}}$. Uses precomputed continuum transfer where the summed
+    /// line emissivity and absorption both vanish. Skips line evaluation
+    /// outside the tabulated profile's support along the ray.
     ///
     /// # Errors
     ///
@@ -310,7 +328,7 @@ impl<'a> BlendedRay<'a> {
             self.segments,
             profile,
             1.0,
-            Some(&self.continuum),
+            Some(self),
         )
     }
 }
@@ -360,16 +378,31 @@ fn trace_blended_ray(
     segments: &[BlendedLineSegment<'_>],
     profile: &GaussianProfile,
     velocity_sign: f64,
-    continuum_cache: Option<&[ContinuumSegment]>,
+    blended_ray: Option<&BlendedRay<'_>>,
 ) -> Result<f64> {
     ensure!(
         channel_velocity.is_finite() && incident.is_finite() && incident >= 0.0,
         "invalid channel velocity or incident intensity"
     );
+    if let Some(ray) = blended_ray
+        && let GaussianProfile::Tabulated(table) = profile
+        && let Some(([min, max], max_width)) = ray.velocity_bounds
+    {
+        // Bound the normalized offset before binning to preserve the lookup's support edge.
+        let distance = (min - channel_velocity)
+            .max(channel_velocity - max)
+            .max(0.0);
+        if table.sample(distance / max_width) == 0.0 {
+            return ray
+                .continuum
+                .iter()
+                .try_fold(incident, |intensity, segment| segment.advance(intensity));
+        }
+    }
     let mut intensity = incident;
     for (index, segment) in segments.iter().enumerate() {
         let dust = segment.continuum;
-        if continuum_cache.is_none() {
+        if blended_ray.is_none() {
             dust.validate()?;
         }
         let line = profile.blended_coefficients(
@@ -377,11 +410,11 @@ fn trace_blended_ray(
             channel_velocity,
             velocity_sign * segment.projected_velocity,
         )?;
-        intensity = if let Some(cache) = continuum_cache
+        intensity = if let Some(ray) = blended_ray
             && line.emissivity == 0.0
             && line.absorption == 0.0
         {
-            cache[index].advance(intensity)?
+            ray.continuum[index].advance(intensity)?
         } else {
             constant_segment(
                 intensity,

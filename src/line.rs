@@ -108,6 +108,16 @@ pub struct LineCoefficients {
     pub absorption: f64,
 }
 
+impl LineCoefficients {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.emissivity.is_finite() && self.emissivity >= 0.0 && self.absorption.is_finite(),
+            "invalid line-centre coefficients"
+        );
+        Ok(())
+    }
+}
+
 /// Line-centre spontaneous emissivity per upper-level number density.
 pub(crate) fn emission_per_particle(einstein_a: f64, width: DopplerWidth) -> f64 {
     H_CGS * C_CGS * einstein_a / (4.0 * PI * PI.sqrt() * width.b())

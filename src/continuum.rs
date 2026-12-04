@@ -161,7 +161,7 @@ impl ContinuumSample {
     }
 }
 
-/// Cached dust transmission and emission for a uniform segment at one wavelength.
+/// Precomputed dust transmission and emission for a uniform segment at one wavelength.
 #[derive(Clone, Copy, Debug)]
 pub struct ContinuumSegment {
     optical_depth: f64,
