@@ -2,9 +2,10 @@
 
 use std::f64::consts::PI;
 
-use anyhow::Result;
 use anyhow::ensure;
+use anyhow::{Context, Result};
 use codata::aliases::{C_CGS, H_CGS, K_CGS};
+use planetes_ext::types::RMatrix;
 
 use crate::line::DopplerWidth;
 use crate::line::{absorption_cross_section, emission_per_particle};
@@ -109,12 +110,19 @@ pub fn channel_wavelength(rest_wavelength: f64, channel_velocity: f64) -> Result
 /// Requires positive finite distance, nonnegative finite intensities and areas,
 /// and representable flux density.
 pub fn flux_density(rays: &[(f64, f64)], distance_cm: f64) -> Result<f64> {
+    integrate_flux_density(rays.iter().copied(), distance_cm)
+}
+
+fn integrate_flux_density(
+    samples: impl Iterator<Item = (f64, f64)>,
+    distance_cm: f64,
+) -> Result<f64> {
     ensure!(
         distance_cm.is_finite() && distance_cm > 0.0,
         "invalid observer distance"
     );
     let mut flux = 0.0;
-    for &(intensity, area) in rays {
+    for (intensity, area) in samples {
         ensure!(
             intensity.is_finite() && intensity >= 0.0 && area.is_finite() && area >= 0.0,
             "invalid ray intensity or projected area"
@@ -131,6 +139,87 @@ pub fn flux_density(rays: &[(f64, f64)], distance_cm: f64) -> Result<f64> {
     }
     ensure!(flux.is_finite(), "unrepresentable flux density");
     Ok(flux)
+}
+
+/// One observer channel on a rectangular grid of equal projected pixel areas.
+pub struct ChannelImage {
+    intensities: RMatrix,
+    pixel_area_cm2: f64,
+}
+
+impl ChannelImage {
+    /// Creates a zero-intensity image with shape `[width, height]` and a pixel
+    /// area in $\mathrm{cm^2}$.
+    ///
+    /// # Errors
+    ///
+    /// Requires nonzero dimensions, a positive finite pixel area, and sufficient storage.
+    pub fn new([width, height]: [usize; 2], pixel_area_cm2: f64) -> Result<Self> {
+        ensure!(
+            width > 0 && height > 0 && pixel_area_cm2.is_finite() && pixel_area_cm2 > 0.0,
+            "invalid image dimensions or pixel area"
+        );
+        let size = width
+            .checked_mul(height)
+            .context("image dimensions overflow")?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(size)?;
+        pixels.resize(size, 0.0);
+        Ok(Self {
+            intensities: RMatrix::from_shape_vec((height, width), pixels)?,
+            pixel_area_cm2,
+        })
+    }
+
+    /// Adds a ray to the zero-based pixel `[x, y]`. Supply specific intensity
+    /// and the effective projected area inside that pixel in $\mathrm{cm^2}$.
+    /// The contribution to the pixel mean is $I_\nu A_{\rm ray}/A_{\rm pixel}$.
+    ///
+    /// # Errors
+    ///
+    /// Requires an in-bounds pixel, finite nonnegative inputs, and a
+    /// representable resulting pixel intensity.
+    pub fn add_ray(&mut self, [x, y]: [usize; 2], intensity: f64, area_cm2: f64) -> Result<()> {
+        ensure!(
+            intensity.is_finite() && intensity >= 0.0 && area_cm2.is_finite() && area_cm2 >= 0.0,
+            "invalid ray intensity or projected area"
+        );
+        let pixel = self
+            .intensities
+            .get_mut((y, x))
+            .context("pixel outside image")?;
+        if intensity > 0.0 && area_cm2 > 0.0 {
+            let weight = area_cm2 / self.pixel_area_cm2;
+            let updated = if weight.is_normal() {
+                intensity.mul_add(weight, *pixel)
+            } else {
+                *pixel + (intensity.ln() + area_cm2.ln() - self.pixel_area_cm2.ln()).exp()
+            };
+            ensure!(updated.is_finite(), "unrepresentable pixel intensity");
+            *pixel = updated;
+        }
+        Ok(())
+    }
+
+    /// Returns the intensity averaged over each full pixel, indexed by `[y, x]`.
+    #[must_use]
+    pub fn intensities(&self) -> &RMatrix {
+        &self.intensities
+    }
+
+    /// Integrates over the image using the pixel solid angle $A_{\rm pixel}/d^2$.
+    /// The distance is in $\mathrm{cm}$.
+    ///
+    /// # Errors
+    ///
+    /// Requires a positive finite distance and a representable flux density.
+    pub fn flux_density(&self, distance_cm: f64) -> Result<f64> {
+        let pixels = self
+            .intensities
+            .iter()
+            .map(|&intensity| (intensity, self.pixel_area_cm2));
+        integrate_flux_density(pixels, distance_cm)
+    }
 }
 
 /// Replaces the constant continuum used to trace a window with a sloping baseline.
