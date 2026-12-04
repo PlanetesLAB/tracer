@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use anyhow::ensure;
+use planetes_ext::interp::CubicSpline;
 use planetes_ext::interp::linear;
 
 use crate::transfer::transmitted_intensity;
@@ -112,6 +113,70 @@ pub fn interpolate_boundary_spectrum(
             },
         )
         .collect())
+}
+
+/// A tabulated background interpolated by a natural cubic spline in
+/// $\ln\nu$ and $\ln J_\nu$.
+pub struct TabulatedBackground {
+    frequencies_hz: Vec<f64>,
+    intensities: Vec<f64>,
+    spline: CubicSpline,
+}
+
+impl TabulatedBackground {
+    /// Prepares a background from frequencies in Hz and mean specific
+    /// intensities in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
+    /// Apply any dilution before supplying the intensities.
+    ///
+    /// # Errors
+    ///
+    /// Requires at least two positive finite, strictly increasing frequencies
+    /// with distinct logarithms, and one positive finite intensity per frequency.
+    pub fn new(frequencies_hz: &[f64], intensities: &[f64]) -> Result<Self> {
+        ensure!(
+            frequencies_hz
+                .iter()
+                .chain(intensities)
+                .all(|&x| x.is_finite() && x > 0.0),
+            "expected positive finite background frequencies and intensities"
+        );
+        let log_frequencies: Vec<_> = frequencies_hz.iter().map(|f| f.ln()).collect();
+        let log_intensities: Vec<_> = intensities.iter().map(|j| j.ln()).collect();
+        let spline = CubicSpline::new(&log_frequencies, &log_intensities)?;
+        Ok(Self {
+            frequencies_hz: frequencies_hz.to_vec(),
+            intensities: intensities.to_vec(),
+            spline,
+        })
+    }
+
+    /// Evaluates the tabulated contribution at a frequency in Hz. Preserves
+    /// the supplied values at the nodes and returns zero outside the table.
+    ///
+    /// # Errors
+    ///
+    /// Requires a positive finite frequency and a representable result.
+    pub fn mean_intensity(&self, frequency_hz: f64) -> Result<f64> {
+        ensure!(
+            frequency_hz.is_finite() && frequency_hz > 0.0,
+            "invalid background frequency"
+        );
+        match self
+            .frequencies_hz
+            .binary_search_by(|f| f.total_cmp(&frequency_hz))
+        {
+            Ok(index) => Ok(self.intensities[index]),
+            Err(upper) if upper > 0 && upper < self.frequencies_hz.len() => {
+                let intensity = self.spline.eval(frequency_hz.ln()).exp();
+                ensure!(
+                    intensity.is_finite(),
+                    "unrepresentable background intensity"
+                );
+                Ok(intensity)
+            }
+            Err(_) => Ok(0.0),
+        }
+    }
 }
 
 /// Local dust extinction and total continuum source function.
