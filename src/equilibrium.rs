@@ -3,6 +3,7 @@
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
+use codata::aliases::{C_CGS, H_CGS};
 use ndarray_linalg::{FactorizeInto, Solve};
 use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
@@ -19,6 +20,38 @@ pub struct RadiativeTransition {
     /// Dimensionless photon occupation $c^2 J_\nu/(2h\nu^3)$.
     /// Set to zero for spontaneous emission into vacuum.
     pub photon_occupation: f64,
+}
+
+/// Converts mean specific intensity $J_\nu$ to photon occupation $c^2 J_\nu/(2h\nu^3)$.
+/// Supply frequency in Hz and intensity in
+/// $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
+///
+/// # Errors
+///
+/// Requires positive finite frequency, nonnegative finite mean intensity, and
+/// representable photon occupation.
+pub fn photon_occupation(frequency_hz: f64, mean_intensity: f64) -> Result<f64> {
+    ensure!(
+        frequency_hz.is_finite() && frequency_hz > 0.0,
+        "invalid radiation frequency"
+    );
+    ensure!(
+        mean_intensity.is_finite() && mean_intensity >= 0.0,
+        "invalid mean intensity"
+    );
+    if mean_intensity == 0.0 {
+        return Ok(0.0);
+    }
+
+    let prefactor = 2.0 * H_CGS / (C_CGS * C_CGS);
+    let scale = prefactor * frequency_hz * frequency_hz * frequency_hz;
+    let occupation = if scale.is_normal() {
+        mean_intensity / scale
+    } else {
+        (mean_intensity.ln() - prefactor.ln() - 3.0 * frequency_hz.ln()).exp()
+    };
+    ensure!(occupation.is_finite(), "unrepresentable photon occupation");
+    Ok(occupation)
 }
 
 /// Solves for normalized level populations at fixed collision and radiation rates.
