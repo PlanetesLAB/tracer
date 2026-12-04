@@ -133,6 +133,68 @@ pub fn flux_density(rays: &[(f64, f64)], distance_cm: f64) -> Result<f64> {
     Ok(flux)
 }
 
+/// Replaces the constant continuum used to trace a window with a sloping baseline.
+/// Supply flux densities in a common unit and channels uniformly spaced in
+/// velocity. The two replacement values are the continuum at the first and
+/// last channels, with linear interpolation in between.
+///
+/// Each output pair contains the corrected total and the replacement continuum.
+/// Their difference is the signed excess relative to the traced continuum.
+/// The additive correction can yield a negative total for deep absorption.
+/// An empty window gives an empty result.
+///
+/// # Errors
+///
+/// Requires finite, nonnegative inputs and representable corrected fluxes.
+/// For a single channel, the edge values must agree.
+pub fn replace_continuum(
+    traced_flux: &[f64],
+    traced_continuum: f64,
+    edge_continuum: [f64; 2],
+) -> Result<Vec<(f64, f64)>> {
+    let [first, last] = edge_continuum;
+    ensure!(
+        [first, last, traced_continuum]
+            .iter()
+            .all(|flux| flux.is_finite() && *flux >= 0.0),
+        "invalid continuum flux density"
+    );
+    #[allow(clippy::float_cmp)]
+    let consistent_edges = traced_flux.len() != 1 || first == last;
+    ensure!(
+        consistent_edges,
+        "continuum edges differ for a single channel"
+    );
+    let intervals = traced_flux.len().saturating_sub(1);
+    let mut corrected = Vec::new();
+    corrected.try_reserve_exact(traced_flux.len())?;
+    for (i, &total) in traced_flux.iter().enumerate() {
+        ensure!(
+            total.is_finite() && total >= 0.0,
+            "invalid traced flux density"
+        );
+        let from_last = intervals - i;
+        #[allow(clippy::cast_precision_loss)]
+        let weight = i.min(from_last) as f64 / intervals.max(1) as f64;
+        let continuum = if i <= from_last {
+            weight.mul_add(last - first, first)
+        } else {
+            weight.mul_add(first - last, last)
+        };
+        // Subtract the traced continuum from the nearer term to limit cancellation.
+        let excess = total - traced_continuum;
+        let continuum_change = continuum - traced_continuum;
+        let flux = if continuum_change.abs() < excess.abs() {
+            total + continuum_change
+        } else {
+            continuum + excess
+        };
+        ensure!(flux.is_finite(), "unrepresentable corrected flux density");
+        corrected.push((flux, continuum));
+    }
+    Ok(corrected)
+}
+
 /// Integrates the continuum-subtracted flux density over frequency.
 /// Supply each channel as $(F_\nu,F_{\nu,\mathrm{cont}},\Delta\nu)$, with
 /// both flux densities in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}}$ and the width in Hz.
