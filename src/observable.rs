@@ -195,6 +195,82 @@ pub fn replace_continuum(
     Ok(corrected)
 }
 
+/// A spectral window sampled in bins of increasing observer frequency.
+pub struct SpectralWindow<'a> {
+    /// Bin edges in Hz, with one more edge than flux-density pair.
+    pub frequency_edges_hz: &'a [f64],
+    /// Total and continuum flux densities, in a common unit.
+    pub flux_density: &'a [(f64, f64)],
+}
+
+/// Flux densities over one retained frequency interval.
+pub struct SpectralBin {
+    /// Lower and upper frequency edges in Hz.
+    pub frequency_edges_hz: [f64; 2],
+    /// Total flux density, which may be signed after continuum correction.
+    pub total: f64,
+    /// Continuum flux density in the same unit as the total.
+    pub continuum: f64,
+}
+
+impl SpectralWindow<'_> {
+    /// Stitches windows into disjoint bins in increasing observer frequency.
+    ///
+    /// The window starting at shorter wavelength owns the overlap. For equal
+    /// starting wavelengths, the earlier input window takes precedence.
+    /// Flux densities are held constant across each bin, so a partially
+    /// covered bin retains its original values over its uncovered interval.
+    /// Gaps between windows are preserved.
+    ///
+    /// # Errors
+    ///
+    /// Requires positive finite, strictly increasing frequency edges, one
+    /// (total, continuum) pair per bin, and finite flux densities with a
+    /// nonnegative continuum.
+    pub fn stitch(windows: &[Self]) -> Result<Vec<SpectralBin>> {
+        let mut ordered = Vec::new();
+        for window in windows {
+            let edges = window.frequency_edges_hz;
+            ensure!(
+                edges.len().checked_sub(1) == Some(window.flux_density.len())
+                    && edges.iter().all(|&edge| edge.is_finite() && edge > 0.0)
+                    && edges.windows(2).all(|pair| pair[0] < pair[1]),
+                "invalid spectral window frequency edges"
+            );
+            ensure!(
+                window.flux_density.iter().all(|&(total, continuum)| {
+                    total.is_finite() && continuum.is_finite() && continuum >= 0.0
+                }),
+                "invalid spectral window flux density"
+            );
+            if !window.flux_density.is_empty() {
+                ordered.push((edges[edges.len() - 1], window));
+            }
+        }
+        ordered.sort_by(|(left, _), (right, _)| right.total_cmp(left));
+
+        let mut upper_limit = f64::INFINITY;
+        let mut bins = Vec::new();
+        for (_, window) in ordered {
+            let edges = window.frequency_edges_hz;
+            for (pair, &(total, continuum)) in edges.windows(2).zip(window.flux_density).rev() {
+                let lower = pair[0];
+                let upper = pair[1].min(upper_limit);
+                if lower < upper {
+                    bins.push(SpectralBin {
+                        frequency_edges_hz: [lower, upper],
+                        total,
+                        continuum,
+                    });
+                }
+            }
+            upper_limit = upper_limit.min(edges[0]);
+        }
+        bins.reverse();
+        Ok(bins)
+    }
+}
+
 /// Integrates the continuum-subtracted flux density over frequency.
 /// Supply each channel as $(F_\nu,F_{\nu,\mathrm{cont}},\Delta\nu)$, with
 /// both flux densities in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}}$ and the width in Hz.
