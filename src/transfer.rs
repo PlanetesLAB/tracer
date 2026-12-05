@@ -44,19 +44,127 @@ impl UpwindInterpolation {
             "invalid upstream intensity"
         );
         let [position, direction_cosine, azimuth] = self.fractions;
-        let interpolate = |[first, second]: [f64; 2], fraction: f64| {
-            if fraction <= 0.5 {
-                fraction.mul_add(second - first, first)
-            } else {
-                (1.0 - fraction).mul_add(first - second, second)
-            }
-        };
         let along_surface = samples.map(|directions| {
-            let azimuth_samples = directions.map(|pair| interpolate(pair, azimuth));
-            interpolate(azimuth_samples, direction_cosine)
+            let azimuth_samples = directions.map(|pair| linear_intensity(pair, azimuth));
+            linear_intensity(azimuth_samples, direction_cosine)
         });
-        Ok(interpolate(along_surface, position))
+        Ok(linear_intensity(along_surface, position))
     }
+}
+
+/// Polynomial interpolation of the incident specific intensity on a radial shell.
+pub struct PolynomialUpwindInterpolation<const POSITION: usize, const AZIMUTH: usize> {
+    position_weights: [f64; POSITION],
+    azimuth_weights: [f64; AZIMUTH],
+    direction_cosine_fraction: f64,
+}
+
+impl<const POSITION: usize, const AZIMUTH: usize> PolynomialUpwindInterpolation<POSITION, AZIMUTH> {
+    /// Prepares polynomial interpolation in polar position and local azimuth,
+    /// with linear interpolation in the local direction cosine.
+    /// Unwrap azimuths across the periodic seam before supplying the coordinates.
+    /// Node arrays may increase or decrease. With two or three nodes, the first
+    /// pair brackets the crossing. With four nodes, the middle pair brackets it.
+    ///
+    /// # Errors
+    ///
+    /// Requires $(4,4)$, $(3,4)$, $(2,4)$, or $(4,2)$ position and azimuth node counts,
+    /// finite strictly monotone nodes with finite spans, a crossing within each
+    /// bracketing pair, finite interpolation weights, and a direction-cosine
+    /// fraction in $[0,1]$.
+    pub fn new(
+        position_nodes: [f64; POSITION],
+        position: f64,
+        direction_cosine_fraction: f64,
+        azimuth_nodes: [f64; AZIMUTH],
+        azimuth: f64,
+    ) -> Result<Self> {
+        ensure!(
+            matches!((POSITION, AZIMUTH), (2..=4, 4) | (4, 2)),
+            "unsupported upstream polynomial stencil"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&direction_cosine_fraction),
+            "invalid upstream direction-cosine fraction"
+        );
+        Ok(Self {
+            position_weights: upwind_weights(position_nodes, position)?,
+            azimuth_weights: upwind_weights(azimuth_nodes, azimuth)?,
+            direction_cosine_fraction,
+        })
+    }
+
+    /// Interpolates samples indexed by position, direction cosine, and azimuth.
+    /// Negative results are clipped to zero after the full interpolation.
+    ///
+    /// # Errors
+    ///
+    /// Requires finite nonnegative samples and a finite interpolated result.
+    pub fn intensity(&self, samples: [[[f64; AZIMUTH]; 2]; POSITION]) -> Result<f64> {
+        ensure!(
+            samples
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|&value| value.is_finite() && value >= 0.0),
+            "invalid upstream intensity"
+        );
+        let intensity = self
+            .azimuth_weights
+            .iter()
+            .enumerate()
+            .map(|(azimuth, &azimuth_weight)| {
+                let along_surface: f64 = samples
+                    .iter()
+                    .zip(self.position_weights)
+                    .map(|(directions, position_weight)| {
+                        let pair = [directions[0][azimuth], directions[1][azimuth]];
+                        position_weight * linear_intensity(pair, self.direction_cosine_fraction)
+                    })
+                    .sum();
+                azimuth_weight * along_surface
+            })
+            .sum::<f64>();
+        ensure!(intensity.is_finite(), "upstream intensity overflow");
+        Ok(intensity.max(0.0))
+    }
+}
+
+fn linear_intensity([first, second]: [f64; 2], fraction: f64) -> f64 {
+    if fraction <= 0.5 {
+        fraction.mul_add(second - first, first)
+    } else {
+        (1.0 - fraction).mul_add(first - second, second)
+    }
+}
+
+fn upwind_weights<const N: usize>(nodes: [f64; N], coordinate: f64) -> Result<[f64; N]> {
+    ensure!(
+        nodes.iter().all(|node| node.is_finite())
+            && (nodes[N - 1] - nodes[0]).is_finite()
+            && (nodes.windows(2).all(|pair| pair[0] < pair[1])
+                || nodes.windows(2).all(|pair| pair[0] > pair[1])),
+        "invalid upstream interpolation nodes"
+    );
+    let start = usize::from(N == 4);
+    let [first, second] = [nodes[start], nodes[start + 1]];
+    ensure!(
+        (first.min(second)..=first.max(second)).contains(&coordinate),
+        "upstream coordinate outside its bracketing nodes"
+    );
+    let weights = std::array::from_fn(|index| {
+        nodes
+            .iter()
+            .enumerate()
+            .filter(|&(other, _)| other != index)
+            .map(|(_, &node)| (coordinate - node) / (nodes[index] - node))
+            .product::<f64>()
+    });
+    ensure!(
+        weights.iter().all(|weight| weight.is_finite()),
+        "upstream interpolation weight overflow"
+    );
+    Ok(weights)
 }
 
 /// Mean transmission from uniformly distributed emission sites to the exit.
