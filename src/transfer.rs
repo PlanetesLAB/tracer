@@ -85,12 +85,12 @@ pub fn constant_segment(
     Ok(outgoing)
 }
 
-/// Treatment of the interpolated emission in a two-endpoint segment.
+/// Treatment of the interpolated emission in a formal transfer step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmissionLimit {
-    /// Cap emission at the trapezoidal integral of unattenuated emissivity.
+    /// Bound emission using the unattenuated emissivity on the traversed interval.
     Unattenuated,
-    /// Use the linear source-function integral directly.
+    /// Use the interpolated source-function integral directly.
     Unbounded,
 }
 
@@ -99,6 +99,7 @@ pub enum EmissionLimit {
 /// depth is the trapezoidal integral of absorption. The source function
 /// varies linearly with optical depth. When only one endpoint has positive
 /// opacity, its source function supplies both endpoints.
+/// The unattenuated bound uses the trapezoidal integral of emissivity.
 ///
 /// For $\tau\le10^{-9}$ the emission is the trapezoidal emissivity integral.
 /// For $\tau\le10^{-6}$ the incident transmission is $1-\tau$. This branch
@@ -164,6 +165,92 @@ pub fn two_endpoint_segment(
     };
     ensure!(outgoing.is_finite(), "unrepresentable outgoing intensity");
     Ok(outgoing)
+}
+
+/// Advances intensity from the upstream to the current sample, using a quadratic
+/// source function in optical depth through those samples and the downstream one.
+/// Supply samples in propagation order and the two adjacent lengths in cm.
+/// Each interval's optical depth uses the trapezoidal mean opacity.
+///
+/// With [`EmissionLimit::Unattenuated`], bracket the emission between zero and
+/// the greater endpoint emissivity times the traversed length. An unconstrained
+/// quadratic can give a negative intensity. When a sample has nonpositive
+/// opacity or the optical-depth spacing degenerates, use [`two_endpoint_segment`].
+///
+/// # Errors
+///
+/// Requires finite inputs, nonnegative emissivities, incident intensity and
+/// lengths, and representable optical depths and outgoing intensity.
+pub fn three_point_segment(
+    incident: f64,
+    samples: [&LineCoefficients; 3],
+    lengths: [f64; 2],
+    limit: EmissionLimit,
+) -> Result<f64> {
+    let [upstream, current, downstream] = samples;
+    let [length, downstream_length] = lengths;
+    ensure!(
+        [incident, length, downstream_length]
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0),
+        "invalid three-point segment input"
+    );
+    for sample in samples {
+        sample.validate()?;
+    }
+    if lengths.contains(&0.0) || samples.iter().any(|sample| sample.absorption <= 0.0) {
+        return two_endpoint_segment(incident, upstream, current, length, limit);
+    }
+
+    let tau = upstream.absorption.midpoint(current.absorption) * length;
+    let downstream_tau = current.absorption.midpoint(downstream.absorption) * downstream_length;
+    ensure!(
+        tau.is_finite() && downstream_tau.is_finite(),
+        "unrepresentable segment optical depth"
+    );
+    let spacing = downstream_tau / tau;
+    if tau == 0.0 || spacing == 0.0 {
+        return two_endpoint_segment(incident, upstream, current, length, limit);
+    }
+    let attenuation = (-tau).exp();
+    let absorbed = -(-tau).exp_m1();
+    let (upstream_weight, curvature) = quadratic_moments(tau, attenuation, absorbed);
+    let upstream_correction = -curvature / (1.0 + spacing);
+    let downstream_correction = upstream_correction / spacing;
+    let linear = weighted_source(upstream, upstream_weight)
+        + weighted_source(current, absorbed - upstream_weight);
+    let correction = (weighted_source(current, upstream_correction)
+        - weighted_source(upstream, upstream_correction))
+        + (weighted_source(current, downstream_correction)
+            - weighted_source(downstream, downstream_correction));
+    let emission = linear + correction;
+    let emission = match limit {
+        EmissionLimit::Unattenuated => {
+            emission.clamp(0.0, upstream.emissivity.max(current.emissivity) * length)
+        }
+        EmissionLimit::Unbounded => emission,
+    };
+    let outgoing = transmitted_intensity(incident, tau) + emission;
+    ensure!(outgoing.is_finite(), "unrepresentable outgoing intensity");
+    Ok(outgoing)
+}
+
+fn quadratic_moments(tau: f64, attenuation: f64, absorbed: f64) -> (f64, f64) {
+    if tau <= 0.5 {
+        // Integrate the exponential series against the linear and curvature terms.
+        let mut term = 1.0;
+        let (mut upstream, mut curvature) = (0.5, 1.0 / 6.0);
+        for k in 1..=16 {
+            let k = f64::from(k);
+            term *= -tau / k;
+            upstream += term / (k + 2.0);
+            curvature += term / ((k + 2.0) * (k + 3.0));
+        }
+        (tau * upstream, -tau * curvature)
+    } else {
+        let upstream = absorbed / tau - attenuation;
+        (upstream, (2.0 / tau - 1.0).mul_add(upstream, -attenuation))
+    }
 }
 
 fn weighted_source(endpoint: &LineCoefficients, weight: f64) -> f64 {
