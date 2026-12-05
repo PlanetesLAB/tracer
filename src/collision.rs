@@ -6,19 +6,6 @@ use planetes_ext::interp::linear;
 use planetes_ext::types::RMatrix;
 use spectre::database::Level;
 
-pub(crate) fn check_levels(levels: &[Level]) -> Result<()> {
-    ensure!(!levels.is_empty(), "empty level list");
-    for level in levels {
-        ensure!(
-            level.energy.as_wavenumber_cm_inv().is_finite()
-                && level.weight.is_finite()
-                && level.weight > 0.0,
-            "invalid level energy or weight"
-        );
-    }
-    Ok(())
-}
-
 /// Downward rate coefficients ($\mathrm{cm^{3}\,s^{-1}}$) on the collider's temperature grid.
 pub struct DownwardTransition<'a> {
     pub upper: usize,
@@ -40,25 +27,11 @@ pub struct Collider<'a> {
 /// Their statistical weights are $9$ and $1$,
 /// including nuclear spin. The high-temperature ortho/para limit is $3$.
 /// See <https://doi.org/10.1016/j.crhy.2005.03.002>.
-///
-/// # Errors
-///
-/// Returns an error for non-finite inputs, a negative density, or a
-/// non-positive kinetic temperature.
-pub fn thermal_h2_densities(total: f64, temperature_k: f64) -> Result<(f64, f64)> {
-    ensure!(total.is_finite() && total >= 0.0, "invalid H2 density");
-    check_temperature(temperature_k)?;
+#[must_use]
+pub fn thermal_h2_densities(total: f64, temperature_k: f64) -> (f64, f64) {
     let ratio = (9.0 * (-170.6 / temperature_k).exp()).min(3.0);
     let para = total / (1.0 + ratio);
-    Ok((para, para * ratio))
-}
-
-pub(crate) fn check_temperature(temperature_k: f64) -> Result<()> {
-    ensure!(
-        temperature_k.is_finite() && temperature_k > 0.0,
-        "invalid kinetic temperature"
-    );
-    Ok(())
+    (para, para * ratio)
 }
 
 /// Builds the collision matrix in $\mathrm{s^{-1}}$, indexed by `[initial_level, final_level]`.
@@ -67,49 +40,22 @@ pub(crate) fn check_temperature(temperature_k: f64) -> Result<()> {
 /// endpoint values outside the grid. Upward rates follow detailed balance.
 ///
 /// # Errors
-///
-/// Returns an error for non-finite inputs, a non-positive kinetic temperature,
-/// an empty level list, or a non-positive statistical weight. Each collider
-/// requires a non-negative density and a nonempty, strictly increasing grid
-/// of positive temperatures. Each transition must connect distinct, valid
-/// levels in descending or equal energy order and supply one non-negative
-/// coefficient per grid point.
+/// Requires a nonempty grid for each collider, in-range level indices, and one
+/// coefficient per temperature for each transition.
 pub fn collision_rates(
     levels: &[Level],
     temperature_k: f64,
     colliders: &[Collider<'_>],
 ) -> Result<RMatrix> {
-    check_temperature(temperature_k)?;
-    check_levels(levels)?;
-
     let mut rates = RMatrix::zeros((levels.len(), levels.len()));
     for collider in colliders {
-        ensure!(
-            collider.density.is_finite() && collider.density >= 0.0,
-            "invalid collider density"
-        );
         let grid = collider.temperatures_k;
-        ensure!(
-            !grid.is_empty()
-                && grid.iter().all(|t| t.is_finite() && *t > 0.0)
-                && grid.windows(2).all(|pair| pair[0] < pair[1]),
-            "expected strictly increasing positive collision temperatures"
-        );
-
         for transition in collider.transitions {
             let (u, l) = (transition.upper, transition.lower);
-            ensure!(
-                u < levels.len()
-                    && l < levels.len()
-                    && u != l
-                    && levels[u].energy.as_wavenumber_cm_inv()
-                        >= levels[l].energy.as_wavenumber_cm_inv(),
-                "invalid downward transition {u} -> {l}"
-            );
             let k = transition.coefficients;
             ensure!(
-                k.len() == grid.len() && k.iter().all(|x| x.is_finite() && *x >= 0.0),
-                "invalid coefficients for transition {u} -> {l}"
+                u < levels.len() && l < levels.len() && !grid.is_empty() && k.len() == grid.len(),
+                "invalid level indices or coefficient table for transition {u} -> {l}"
             );
             let downward = collider.density * linear(temperature_k, grid, k);
             let gap_k = codata::SECOND_RADIATION_CONSTANT_CGS

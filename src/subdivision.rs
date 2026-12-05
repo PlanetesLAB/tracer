@@ -22,9 +22,7 @@ use crate::line::DopplerWidth;
 ///
 /// # Errors
 ///
-/// Requires finite endpoint velocities, nonnegative finite length, positive
-/// finite profile resolution, at least one width, and a count that fits in a
-/// 32-bit unsigned integer.
+/// An empty width list gives one segment. Returns an error if the sampling count exceeds $2^{32}-1$.
 pub fn uniform_velocity_subdivision(
     length: f64,
     entrance_velocity: f64,
@@ -32,33 +30,15 @@ pub fn uniform_velocity_subdivision(
     widths: &[DopplerWidth],
     profile_resolution: f64,
 ) -> Result<impl Iterator<Item = (f64, f64)> + use<>> {
-    ensure!(
-        length.is_finite() && length >= 0.0,
-        "invalid segment length"
-    );
-    ensure!(
-        entrance_velocity.is_finite() && exit_velocity.is_finite(),
-        "invalid endpoint velocity"
-    );
-    ensure!(
-        profile_resolution.is_finite() && profile_resolution > 0.0,
-        "invalid profile resolution"
-    );
-    ensure!(!widths.is_empty(), "missing Doppler width");
     let narrowest = widths.iter().map(|w| w.b()).fold(f64::INFINITY, f64::min);
     let span = (exit_velocity - entrance_velocity).abs();
-    let scaled_span = span * 5.0;
-    let width_steps = if scaled_span.is_finite() {
-        scaled_span / narrowest
-    } else {
-        (span / narrowest) * 5.0
-    };
+    let width_steps = (span / narrowest) * 5.0;
     let requested = width_steps.floor().max(1.0);
     let cap = (span / profile_resolution).floor() + 1.0;
     let count = requested.min(cap);
     ensure!(
-        count <= f64::from(u32::MAX),
-        "velocity subdivision count exceeds supported range"
+        (1.0..=f64::from(u32::MAX)).contains(&count),
+        "invalid velocity span or unsupported subdivision count"
     );
     let step = length / count;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -76,21 +56,14 @@ pub fn uniform_velocity_subdivision(
 /// segment, always retaining both endpoints. Adjacent positions bound one
 /// transfer step; interpolate local quantities at each position.
 ///
-/// # Errors
-///
-/// Requires finite velocities and a representable projected velocity difference.
 pub fn resonance_subdivision(
     entrance_velocity: f64,
     exit_velocity: f64,
     channel_velocity: f64,
     entrance_width: DopplerWidth,
     exit_width: DopplerWidth,
-) -> Result<impl Iterator<Item = f64>> {
+) -> impl Iterator<Item = f64> {
     let span = exit_velocity - entrance_velocity;
-    ensure!(
-        span.is_finite() && channel_velocity.is_finite(),
-        "invalid resonance velocity"
-    );
     let width = entrance_width.b().midpoint(exit_width.b());
     let (centre, scale) = if span.abs() / width > 1.0 / 6.0 {
         (
@@ -113,5 +86,5 @@ pub fn resonance_subdivision(
             None
         }
     });
-    Ok(once(0.0).chain(interior).chain(once(1.0)))
+    once(0.0).chain(interior).chain(once(1.0))
 }

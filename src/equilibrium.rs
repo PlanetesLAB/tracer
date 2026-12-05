@@ -8,8 +8,6 @@ use ndarray_linalg::{FactorizeInto, Solve};
 use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
 
-use crate::collision::check_levels;
-
 /// Radiative transition with a prescribed background at its line frequency.
 #[derive(Clone, Copy, Debug)]
 pub struct RadiativeTransition {
@@ -25,33 +23,10 @@ pub struct RadiativeTransition {
 /// Converts mean specific intensity $J_\nu$ to photon occupation $c^2 J_\nu/(2h\nu^3)$.
 /// Supply frequency in Hz and intensity in
 /// $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
-///
-/// # Errors
-///
-/// Requires positive finite frequency, nonnegative finite mean intensity, and
-/// representable photon occupation.
-pub fn photon_occupation(frequency_hz: f64, mean_intensity: f64) -> Result<f64> {
-    ensure!(
-        frequency_hz.is_finite() && frequency_hz > 0.0,
-        "invalid radiation frequency"
-    );
-    ensure!(
-        mean_intensity.is_finite() && mean_intensity >= 0.0,
-        "invalid mean intensity"
-    );
-    if mean_intensity == 0.0 {
-        return Ok(0.0);
-    }
-
-    let prefactor = 2.0 * H_CGS / (C_CGS * C_CGS);
-    let scale = prefactor * frequency_hz * frequency_hz * frequency_hz;
-    let occupation = if scale.is_normal() {
-        mean_intensity / scale
-    } else {
-        (mean_intensity.ln() - prefactor.ln() - 3.0 * frequency_hz.ln()).exp()
-    };
-    ensure!(occupation.is_finite(), "unrepresentable photon occupation");
-    Ok(occupation)
+#[must_use]
+pub fn photon_occupation(frequency_hz: f64, mean_intensity: f64) -> f64 {
+    let conversion = C_CGS * C_CGS / (2.0 * H_CGS);
+    (mean_intensity.ln() + conversion.ln() - 3.0 * frequency_hz.ln()).exp()
 }
 
 /// Solves for normalized level populations at fixed collision and radiation rates.
@@ -60,51 +35,45 @@ pub fn photon_occupation(frequency_hz: f64, mean_intensity: f64) -> Result<f64> 
 ///
 /// # Errors
 ///
-/// Requires valid levels, a matching finite nonnegative collision matrix,
-/// and valid downward transitions with finite nonnegative rates and occupations.
-/// Returns an error if normalization cannot uniquely fix the steady state or
-/// the linear solve cannot represent its populations.
+/// Requires a nonempty set of levels, a matching collision matrix, and in-range
+/// transition indices. Returns an error for invalid total rates, an undetermined
+/// steady state, or linear solve failure.
 pub fn optically_thin_populations(
     levels: &[Level],
     collisions: &RMatrix,
     lines: &[RadiativeTransition],
 ) -> Result<RVector> {
-    check_levels(levels)?;
     let n = levels.len();
     ensure!(
-        collisions.dim() == (n, n),
-        "collision matrix does not match level count"
+        n > 0 && collisions.dim() == (n, n),
+        "collision matrix does not match a nonempty level list"
     );
-    ensure!(
-        collisions.diag().iter().all(|&x| x == 0.0),
-        "expected zero collision diagonal"
-    );
-    ensure!(
-        collisions.iter().all(|x| x.is_finite() && *x >= 0.0),
-        "invalid collision rate"
-    );
+    for line in lines {
+        let (u, l) = (line.upper, line.lower);
+        ensure!(u < n && l < n && u != l, "invalid transition {u} -> {l}");
+    }
+    solve_populations(levels, collisions, lines)
+}
+
+pub(crate) fn solve_populations(
+    levels: &[Level],
+    collisions: &RMatrix,
+    lines: &[RadiativeTransition],
+) -> Result<RVector> {
     let mut rates = collisions.clone();
     for line in lines {
         let (u, l) = (line.upper, line.lower);
-        ensure!(
-            u < n
-                && l < n
-                && levels[u].energy.as_wavenumber_cm_inv()
-                    > levels[l].energy.as_wavenumber_cm_inv(),
-            "invalid radiative transition {u} -> {l}"
-        );
-        let photons = line.photon_occupation;
-        let a = line.einstein_a;
-        ensure!(
-            a.is_finite() && a >= 0.0 && photons.is_finite() && photons >= 0.0,
-            "invalid radiation rate or photon occupation"
-        );
-        rates[[u, l]] += a * (1.0 + photons);
-        rates[[l, u]] += a * photons * (levels[u].weight / levels[l].weight);
+        let downward = rates[[u, l]] + line.einstein_a * (1.0 + line.photon_occupation);
+        let upward = rates[[l, u]]
+            + line.einstein_a * line.photon_occupation * (levels[u].weight / levels[l].weight);
+        rates[[u, l]] = downward;
+        rates[[l, u]] = upward;
     }
+    // Self-rates never enter the population balance.
+    rates.diag_mut().fill(0.0);
     ensure!(
-        rates.iter().all(|x| x.is_finite()),
-        "transition rate overflow"
+        rates.iter().all(|&rate| rate.is_finite() && rate >= 0.0),
+        "invalid total transition rate"
     );
     stationary_populations(&rates)
 }
@@ -161,7 +130,6 @@ fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
     let mut inflow = RVector::zeros(m);
     for (row, &i) in active.iter().enumerate() {
         let loss = rates.row(i).sum();
-        ensure!(loss.is_finite(), "total transition rate overflow");
         for (col, &j) in active.iter().enumerate() {
             balance[(row, col)] = if i == j { loss } else { -rates[[j, i]] };
         }
@@ -172,16 +140,25 @@ fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
         balance.row_mut(row).mapv_inplace(|v| v / scale);
         inflow[row] /= scale;
     }
+    ensure!(
+        balance
+            .iter()
+            .chain(inflow.iter())
+            .all(|value| value.is_finite()),
+        "unrepresentable level balance"
+    );
     let relative = balance
         .factorize_into()
         .context("level balance factorization failed")?
         .solve_into(inflow)
         .context("level balance solve failed")?;
+    ensure!(
+        relative
+            .iter()
+            .all(|&value| value.is_finite() && value >= 0.0),
+        "unresolved equilibrium populations"
+    );
     for (&i, &value) in active.iter().zip(relative.iter()) {
-        ensure!(
-            value.is_finite() && value >= 0.0,
-            "unresolved equilibrium population at level {i}"
-        );
         population[i] = value;
     }
     let peak = relative.iter().copied().fold(1.0, f64::max);

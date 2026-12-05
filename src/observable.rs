@@ -8,7 +8,7 @@ use codata::aliases::{C_CGS, H_CGS, K_CGS};
 use planetes_ext::types::RMatrix;
 
 use crate::line::DopplerWidth;
-use crate::line::{absorption_cross_section, emission_per_particle};
+use crate::line::line_centre;
 use crate::transfer::mean_transmission;
 
 /// Returns ascending frequency samples and their common integration weight, in Hz.
@@ -18,36 +18,20 @@ use crate::transfer::mean_transmission;
 ///
 /// # Errors
 ///
-/// Requires a positive finite rest frequency, $0<V<c$, at least two points,
-/// and distinct, positive, representable frequencies and weight.
+/// Returns an error when fewer than two points are requested or allocation fails.
 pub fn frequency_passband(
     rest_frequency_hz: f64,
     velocity_half_width_cm_s: f64,
     points: u32,
 ) -> Result<(Vec<f64>, f64)> {
-    ensure!(
-        rest_frequency_hz.is_finite() && rest_frequency_hz > 0.0,
-        "invalid rest frequency"
-    );
-    ensure!(
-        velocity_half_width_cm_s > 0.0 && velocity_half_width_cm_s < C_CGS && points >= 2,
-        "invalid passband half-width or sample count"
-    );
+    ensure!(points >= 2, "a passband needs at least two points");
     let half_intervals = 0.5 * f64::from(points - 1);
     let half_span = rest_frequency_hz * (velocity_half_width_cm_s / C_CGS);
     let weight = half_span / half_intervals;
-    ensure!(
-        weight.is_finite() && weight > 0.0,
-        "unrepresentable passband weight"
-    );
     let mut frequencies = Vec::new();
     frequencies.try_reserve_exact(usize::try_from(points)?)?;
     for i in 0..points {
         let frequency = (f64::from(i) - half_intervals).mul_add(weight, rest_frequency_hz);
-        ensure!(
-            frequency.is_finite() && frequency > *frequencies.last().unwrap_or(&0.0),
-            "unrepresentable passband frequency grid"
-        );
         frequencies.push(frequency);
     }
     Ok((frequencies, weight))
@@ -56,43 +40,17 @@ pub fn frequency_passband(
 /// Maps a unit uniform draw $u\in[0,1)$ to $v_{\rm centre}+(u-1/2)\Delta v$.
 /// The centre, full channel width $\Delta v$, and result are in
 /// $\mathrm{cm\,s^{-1}}$. Use the same sampled velocity along the entire ray.
-///
-/// # Errors
-///
-/// Requires a finite centre, positive finite width, a draw in $[0,1)$,
-/// and a finite sampled velocity.
-pub fn sample_channel_velocity(centre_cm_s: f64, width_cm_s: f64, unit_sample: f64) -> Result<f64> {
-    ensure!(
-        centre_cm_s.is_finite() && width_cm_s.is_finite() && width_cm_s > 0.0,
-        "invalid channel centre or width"
-    );
-    ensure!((0.0..1.0).contains(&unit_sample), "invalid unit sample");
-    let velocity = (unit_sample - 0.5).mul_add(width_cm_s, centre_cm_s);
-    ensure!(velocity.is_finite(), "unrepresentable sampled velocity");
-    Ok(velocity)
+#[must_use]
+pub fn sample_channel_velocity(centre_cm_s: f64, width_cm_s: f64, unit_sample: f64) -> f64 {
+    (unit_sample - 0.5).mul_add(width_cm_s, centre_cm_s)
 }
 
 /// Returns the channel wavelength $\lambda=\lambda_0\sqrt{(c-v)/(c+v)}$
 /// in the same unit as the rest wavelength. Supply the channel velocity
 /// in $\mathrm{cm\,s^{-1}}$, positive toward the observer.
-///
-/// # Errors
-///
-/// Requires a positive finite rest wavelength, $|v|<c$, and a representable
-/// positive channel wavelength.
-pub fn channel_wavelength(rest_wavelength: f64, channel_velocity: f64) -> Result<f64> {
-    ensure!(
-        rest_wavelength.is_finite() && rest_wavelength > 0.0,
-        "invalid rest wavelength"
-    );
-    ensure!(channel_velocity.abs() < C_CGS, "invalid channel velocity");
-    let wavelength =
-        rest_wavelength * ((C_CGS - channel_velocity) / (C_CGS + channel_velocity)).sqrt();
-    ensure!(
-        wavelength.is_finite() && wavelength > 0.0,
-        "unrepresentable channel wavelength"
-    );
-    Ok(wavelength)
+#[must_use]
+pub fn channel_wavelength(rest_wavelength: f64, channel_velocity: f64) -> f64 {
+    rest_wavelength * ((C_CGS - channel_velocity) / (C_CGS + channel_velocity)).sqrt()
 }
 
 /// Integrates one observer channel, $F_\nu=\sum_i I_{\nu,i}A_i/d^2$.
@@ -104,41 +62,15 @@ pub fn channel_wavelength(rest_wavelength: f64, channel_velocity: f64) -> Result
 ///
 /// Supply distance in $\mathrm{cm}$. The result is in
 /// $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}}$.
-///
-/// # Errors
-///
-/// Requires positive finite distance, nonnegative finite intensities and areas,
-/// and representable flux density.
-pub fn flux_density(rays: &[(f64, f64)], distance_cm: f64) -> Result<f64> {
+#[must_use]
+pub fn flux_density(rays: &[(f64, f64)], distance_cm: f64) -> f64 {
     integrate_flux_density(rays.iter().copied(), distance_cm)
 }
 
-fn integrate_flux_density(
-    samples: impl Iterator<Item = (f64, f64)>,
-    distance_cm: f64,
-) -> Result<f64> {
-    ensure!(
-        distance_cm.is_finite() && distance_cm > 0.0,
-        "invalid observer distance"
-    );
-    let mut flux = 0.0;
-    for (intensity, area) in samples {
-        ensure!(
-            intensity.is_finite() && intensity >= 0.0 && area.is_finite() && area >= 0.0,
-            "invalid ray intensity or projected area"
-        );
-        if intensity > 0.0 && area > 0.0 {
-            let scaled_intensity = intensity / distance_cm;
-            let scaled_area = area / distance_cm;
-            flux = if scaled_intensity.is_normal() && scaled_area.is_normal() {
-                scaled_intensity.mul_add(scaled_area, flux)
-            } else {
-                flux + (intensity.ln() + area.ln() - 2.0 * distance_cm.ln()).exp()
-            };
-        }
-    }
-    ensure!(flux.is_finite(), "unrepresentable flux density");
-    Ok(flux)
+fn integrate_flux_density(samples: impl Iterator<Item = (f64, f64)>, distance_cm: f64) -> f64 {
+    samples
+        .map(|(intensity, area)| intensity * area / distance_cm / distance_cm)
+        .sum()
 }
 
 /// One observer channel on a rectangular grid of equal projected pixel areas.
@@ -153,12 +85,8 @@ impl ChannelImage {
     ///
     /// # Errors
     ///
-    /// Requires nonzero dimensions, a positive finite pixel area, and sufficient storage.
+    /// Returns an error if the image cannot be allocated.
     pub fn new([width, height]: [usize; 2], pixel_area_cm2: f64) -> Result<Self> {
-        ensure!(
-            width > 0 && height > 0 && pixel_area_cm2.is_finite() && pixel_area_cm2 > 0.0,
-            "invalid image dimensions or pixel area"
-        );
         let size = width
             .checked_mul(height)
             .context("image dimensions overflow")?;
@@ -177,24 +105,14 @@ impl ChannelImage {
     ///
     /// # Errors
     ///
-    /// Requires an in-bounds pixel, finite nonnegative inputs, and a
-    /// representable resulting pixel intensity.
+    /// Returns an error for an out-of-bounds pixel or pixel overflow.
     pub fn add_ray(&mut self, [x, y]: [usize; 2], intensity: f64, area_cm2: f64) -> Result<()> {
-        ensure!(
-            intensity.is_finite() && intensity >= 0.0 && area_cm2.is_finite() && area_cm2 >= 0.0,
-            "invalid ray intensity or projected area"
-        );
         let pixel = self
             .intensities
             .get_mut((y, x))
             .context("pixel outside image")?;
         if intensity > 0.0 && area_cm2 > 0.0 {
-            let weight = area_cm2 / self.pixel_area_cm2;
-            let updated = if weight.is_normal() {
-                intensity.mul_add(weight, *pixel)
-            } else {
-                *pixel + (intensity.ln() + area_cm2.ln() - self.pixel_area_cm2.ln()).exp()
-            };
+            let updated = *pixel + (intensity * area_cm2) / self.pixel_area_cm2;
             ensure!(updated.is_finite(), "unrepresentable pixel intensity");
             *pixel = updated;
         }
@@ -209,11 +127,8 @@ impl ChannelImage {
 
     /// Integrates over the image using the pixel solid angle $A_{\rm pixel}/d^2$.
     /// The distance is in $\mathrm{cm}$.
-    ///
-    /// # Errors
-    ///
-    /// Requires a positive finite distance and a representable flux density.
-    pub fn flux_density(&self, distance_cm: f64) -> Result<f64> {
+    #[must_use]
+    pub fn flux_density(&self, distance_cm: f64) -> f64 {
         let pixels = self
             .intensities
             .iter()
@@ -234,34 +149,18 @@ impl ChannelImage {
 ///
 /// # Errors
 ///
-/// Requires finite, nonnegative inputs and representable corrected fluxes.
-/// For a single channel, the edge values must agree.
+/// Returns an error if allocation fails. For a single channel, the first edge
+/// supplies the continuum.
 pub fn replace_continuum(
     traced_flux: &[f64],
     traced_continuum: f64,
     edge_continuum: [f64; 2],
 ) -> Result<Vec<(f64, f64)>> {
     let [first, last] = edge_continuum;
-    ensure!(
-        [first, last, traced_continuum]
-            .iter()
-            .all(|flux| flux.is_finite() && *flux >= 0.0),
-        "invalid continuum flux density"
-    );
-    #[allow(clippy::float_cmp)]
-    let consistent_edges = traced_flux.len() != 1 || first == last;
-    ensure!(
-        consistent_edges,
-        "continuum edges differ for a single channel"
-    );
     let intervals = traced_flux.len().saturating_sub(1);
     let mut corrected = Vec::new();
     corrected.try_reserve_exact(traced_flux.len())?;
     for (i, &total) in traced_flux.iter().enumerate() {
-        ensure!(
-            total.is_finite() && total >= 0.0,
-            "invalid traced flux density"
-        );
         let from_last = intervals - i;
         #[allow(clippy::cast_precision_loss)]
         let weight = i.min(from_last) as f64 / intervals.max(1) as f64;
@@ -278,7 +177,6 @@ pub fn replace_continuum(
         } else {
             continuum + excess
         };
-        ensure!(flux.is_finite(), "unrepresentable corrected flux density");
         corrected.push((flux, continuum));
     }
     Ok(corrected)
@@ -313,24 +211,14 @@ impl SpectralWindow<'_> {
     ///
     /// # Errors
     ///
-    /// Requires positive finite, strictly increasing frequency edges, one
-    /// (total, continuum) pair per bin, and finite flux densities with a
-    /// nonnegative continuum.
+    /// Returns an error when the number of edges and bins disagree.
     pub fn stitch(windows: &[Self]) -> Result<Vec<SpectralBin>> {
         let mut ordered = Vec::new();
         for window in windows {
             let edges = window.frequency_edges_hz;
             ensure!(
-                edges.len().checked_sub(1) == Some(window.flux_density.len())
-                    && edges.iter().all(|&edge| edge.is_finite() && edge > 0.0)
-                    && edges.windows(2).all(|pair| pair[0] < pair[1]),
-                "invalid spectral window frequency edges"
-            );
-            ensure!(
-                window.flux_density.iter().all(|&(total, continuum)| {
-                    total.is_finite() && continuum.is_finite() && continuum >= 0.0
-                }),
-                "invalid spectral window flux density"
+                edges.len().checked_sub(1) == Some(window.flux_density.len()),
+                "expected one more frequency edge than flux bin"
             );
             if !window.flux_density.is_empty() {
                 ordered.push((edges[edges.len() - 1], window));
@@ -365,17 +253,13 @@ impl SpectralWindow<'_> {
 /// both flux densities in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}}$ and the width in Hz.
 /// The result is in $\mathrm{erg\,s^{-1}\,cm^{-2}}$ and is negative for net absorption.
 /// An empty spectrum gives zero.
-///
-/// # Errors
-///
-/// Requires nonnegative finite flux densities, positive finite widths, and
-/// representable channel contributions and sums.
-pub fn integrated_line_flux(channels: &[(f64, f64, f64)]) -> Result<f64> {
+#[must_use]
+pub fn integrated_line_flux(channels: &[(f64, f64, f64)]) -> f64 {
     let mut sum = CompensatedSum::default();
     for &(total, continuum, width_hz) in channels {
-        sum.add(line_flux_contribution(total, continuum, width_hz)?);
+        sum.add((total - continuum) * width_hz);
     }
-    sum.finish("unrepresentable integrated line flux")
+    sum.total()
 }
 
 /// Returns the signed wavelength centroid of a continuum-subtracted line.
@@ -384,45 +268,18 @@ pub fn integrated_line_flux(channels: &[(f64, f64, f64)]) -> Result<f64> {
 /// The centroid uses weights $(F_\nu-F_{\nu,\mathrm{cont}})\Delta\nu$ and
 /// shares the input wavelength unit. Mixed emission and absorption can place
 /// it outside the sampled interval. Returns None when the net flux is zero.
-///
-/// # Errors
-///
-/// Requires positive finite wavelengths, valid flux densities and widths,
-/// and representable channel contributions, moments and centroid.
-pub fn line_centroid(channels: &[(f64, f64, f64, f64)]) -> Result<Option<f64>> {
-    let Some(&(origin, ..)) = channels.first() else {
-        return Ok(None);
-    };
+#[must_use]
+pub fn line_centroid(channels: &[(f64, f64, f64, f64)]) -> Option<f64> {
+    let &(origin, ..) = channels.first()?;
     let mut flux = CompensatedSum::default();
     let mut moment = CompensatedSum::default();
     for &(wavelength, total, continuum, width_hz) in channels {
-        ensure!(
-            wavelength.is_finite() && wavelength > 0.0,
-            "invalid channel wavelength"
-        );
-        let contribution = line_flux_contribution(total, continuum, width_hz)?;
+        let contribution = (total - continuum) * width_hz;
         flux.add(contribution);
         moment.add((wavelength - origin) * contribution);
     }
-    let flux = flux.finish("unrepresentable integrated line flux")?;
-    if flux == 0.0 {
-        return Ok(None);
-    }
-    let centroid = origin + moment.finish("unrepresentable line moment")? / flux;
-    ensure!(centroid.is_finite(), "unrepresentable line centroid");
-    Ok(Some(centroid))
-}
-
-fn line_flux_contribution(total: f64, continuum: f64, width_hz: f64) -> Result<f64> {
-    ensure!(
-        total.is_finite() && total >= 0.0 && continuum.is_finite() && continuum >= 0.0,
-        "invalid channel flux density"
-    );
-    ensure!(
-        width_hz.is_finite() && width_hz > 0.0,
-        "invalid channel frequency width"
-    );
-    Ok((total - continuum) * width_hz)
+    let flux = flux.total();
+    (flux != 0.0).then(|| origin + moment.total() / flux)
 }
 
 #[derive(Default)]
@@ -443,10 +300,8 @@ impl CompensatedSum {
         self.sum = next;
     }
 
-    fn finish(self, error: &str) -> Result<f64> {
-        let result = self.sum + self.correction;
-        ensure!(result.is_finite(), "{error}");
-        Ok(result)
+    fn total(self) -> f64 {
+        self.sum + self.correction
     }
 }
 
@@ -477,11 +332,8 @@ pub struct LineObservables {
 /// The integrals assume a Gaussian brightness profile with the supplied Doppler
 /// width and the calculated peak. Opacity broadening can change the actual profile.
 ///
-/// # Errors
-///
-/// Requires positive finite frequency and weight ratio, nonnegative finite
-/// columns, spontaneous rate and background intensity, and representable
-/// transfer results. Strong unsaturated amplification can overflow.
+/// Strong unsaturated amplification can overflow.
+#[must_use]
 pub fn homogeneous_line(
     frequency_hz: f64,
     einstein_a: f64,
@@ -490,20 +342,14 @@ pub fn homogeneous_line(
     lower_column: f64,
     width: DopplerWidth,
     background_intensity: f64,
-) -> Result<LineObservables> {
-    ensure!(
-        frequency_hz.is_finite() && frequency_hz > 0.0,
-        "invalid line frequency"
-    );
-    ensure!(
-        weight_ratio.is_finite() && weight_ratio > 0.0,
-        "invalid statistical weight ratio"
-    );
-    ensure!(
-        [upper_column, lower_column, einstein_a, background_intensity]
-            .iter()
-            .all(|x| x.is_finite() && *x >= 0.0),
-        "invalid column, spontaneous rate, or background intensity"
+) -> LineObservables {
+    let line = line_centre(
+        frequency_hz,
+        einstein_a,
+        weight_ratio,
+        upper_column,
+        lower_column,
+        width,
     );
 
     let wavelength = C_CGS / frequency_hz;
@@ -521,12 +367,10 @@ pub fn homogeneous_line(
         Some(photon_temperature / log_ratio)
     };
 
-    let cross_section = absorption_cross_section(wavelength, einstein_a, width);
-    let optical_depth = cross_section * difference;
-    let emission = emission_per_particle(einstein_a, width) * upper_column;
+    let optical_depth = line.absorption;
     // Integrate emissivity directly to keep the zero-opacity limit finite.
     let absorbed = -(-optical_depth).exp_m1();
-    let excess_intensity = emission.mul_add(
+    let excess_intensity = line.emissivity.mul_add(
         mean_transmission(optical_depth),
         -background_intensity * absorbed,
     );
@@ -534,24 +378,12 @@ pub fn homogeneous_line(
     let velocity_area = PI.sqrt() * width.b();
     let integrated_temperature = radiation_temperature * velocity_area / 1e5;
     let surface_flux = 4.0 * PI * excess_intensity * velocity_area / wavelength;
-    ensure!(
-        [
-            optical_depth,
-            excess_intensity,
-            radiation_temperature,
-            integrated_temperature,
-            surface_flux
-        ]
-        .iter()
-        .all(|x| x.is_finite()),
-        "unrepresentable homogeneous line observable"
-    );
-    Ok(LineObservables {
+    LineObservables {
         excitation_temperature,
         optical_depth,
         excess_intensity,
         radiation_temperature,
         integrated_temperature,
         surface_flux,
-    })
+    }
 }

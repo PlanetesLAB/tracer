@@ -6,7 +6,7 @@ use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
 
 use crate::equilibrium::RadiativeTransition;
-use crate::equilibrium::optically_thin_populations;
+use crate::equilibrium::{optically_thin_populations, solve_populations};
 use crate::escape::EscapeGeometry;
 use crate::line::DopplerWidth;
 use crate::line::absorption_cross_section;
@@ -32,8 +32,8 @@ pub struct TrappedEquilibrium {
 ///
 /// # Errors
 ///
-/// Returns an error for invalid equilibrium inputs, a negative or non-finite
-/// column, an unsupported escape factor, or failure to converge in 9999 updates.
+/// Returns an error for invalid equilibrium inputs, an unsupported escape
+/// factor, or failure to converge in 9999 updates.
 pub fn trapped_populations(
     levels: &[Level],
     collisions: &RMatrix,
@@ -42,10 +42,6 @@ pub fn trapped_populations(
     width: DopplerWidth,
     geometry: EscapeGeometry,
 ) -> Result<TrappedEquilibrium> {
-    ensure!(
-        column.is_finite() && column >= 0.0,
-        "invalid molecular column"
-    );
     let mut populations = optically_thin_populations(levels, collisions, lines)?;
     let mut scales = Vec::with_capacity(lines.len());
     let mut temperatures = Vec::with_capacity(lines.len());
@@ -76,14 +72,14 @@ pub fn trapped_populations(
         for ((line, adjusted), &tau) in lines.iter().zip(&mut effective).zip(&optical_depths) {
             let escape = geometry.probability(tau);
             ensure!(
-                tau.is_finite() && escape.is_finite() && escape > 0.0,
+                escape > 0.0,
                 "invalid escape factor for transition {} -> {} at optical depth {tau}",
                 line.upper,
                 line.lower
             );
             adjusted.einstein_a = line.einstein_a * escape;
         }
-        let candidate = optically_thin_populations(levels, collisions, &effective)?;
+        let candidate = solve_populations(levels, collisions, &effective)?;
         let populations_stable = populations
             .iter()
             .zip(&candidate)
