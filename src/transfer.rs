@@ -31,15 +31,7 @@ impl<'a> ShortCharacteristic<'a> {
             upstream_distances_cm.len() == stencil_available.len(),
             "upstream crossings and stencil flags differ in count"
         );
-        ensure!(
-            upstream_distances_cm
-                .iter()
-                .all(|&distance| distance.is_finite() && distance > 0.0)
-                && upstream_distances_cm
-                    .windows(2)
-                    .all(|pair| pair[0] < pair[1]),
-            "invalid upstream crossing distances"
-        );
+        Self::validate_upstream_distances(upstream_distances_cm)?;
         ensure!(
             downstream_distance_cm.is_none_or(|distance| distance.is_finite() && distance > 0.0),
             "invalid downstream crossing distance"
@@ -78,6 +70,98 @@ impl<'a> ShortCharacteristic<'a> {
     #[must_use]
     pub fn downstream_distance(&self) -> Option<f64> {
         self.downstream_distance_cm
+    }
+
+    fn validate_upstream_distances(distances: &[f64]) -> Result<()> {
+        ensure!(
+            distances
+                .iter()
+                .all(|&distance| distance.is_finite() && distance > 0.0)
+                && distances.windows(2).all(|pair| pair[0] < pair[1]),
+            "invalid upstream crossing distances"
+        );
+        Ok(())
+    }
+}
+
+/// The specific intensities at one frequency during an ordered grid sweep.
+pub struct DirectionalSweep {
+    intensities: Vec<Option<f64>>,
+}
+
+impl DirectionalSweep {
+    /// Starts a sweep with known boundary intensities and unset interior slots.
+    /// Indices identify the host's spatial and directional samples.
+    ///
+    /// # Errors
+    ///
+    /// Requires every supplied intensity to be finite and nonnegative.
+    pub fn new(intensities: Vec<Option<f64>>) -> Result<Self> {
+        ensure!(
+            intensities
+                .iter()
+                .flatten()
+                .all(|&intensity| intensity.is_finite() && intensity >= 0.0),
+            "invalid sweep boundary intensity"
+        );
+        Ok(Self { intensities })
+    }
+
+    /// Fills one target with the two-endpoint solution along a short characteristic.
+    /// Supply upstream crossing distances in cm, nearest first, and coefficients
+    /// at the target followed by the coefficients at those crossings in the same
+    /// order. The host calls this method in its sweep order.
+    ///
+    /// The callback receives a crossing index and the current intensities. It
+    /// returns an incident intensity from the crossing's stencil, or `None`
+    /// if any required sample is unset. The first available stencil supplies the
+    /// incident intensity. The target is filled only after successful transfer.
+    ///
+    /// # Errors
+    ///
+    /// Requires an unset target, strictly increasing finite positive distances,
+    /// one coefficient sample per point, and a usable upstream intensity.
+    /// Propagates stencil and segment transfer errors.
+    pub fn advance(
+        &mut self,
+        target: usize,
+        upstream_distances_cm: &[f64],
+        coefficients: &[LineCoefficients],
+        limit: EmissionLimit,
+        mut upstream_intensity: impl FnMut(usize, &[Option<f64>]) -> Result<Option<f64>>,
+    ) -> Result<f64> {
+        ensure!(
+            matches!(self.intensities.get(target), Some(None)),
+            "sweep target is out of range or already set"
+        );
+        ensure!(
+            coefficients.len() == upstream_distances_cm.len() + 1,
+            "short characteristic points and coefficients differ in count"
+        );
+        ShortCharacteristic::validate_upstream_distances(upstream_distances_cm)?;
+
+        for upstream in 0..upstream_distances_cm.len() {
+            let Some(mut intensity) = upstream_intensity(upstream, &self.intensities)? else {
+                continue;
+            };
+            let path = ShortCharacteristic {
+                upstream_distances_cm: &upstream_distances_cm[..=upstream],
+                downstream_distance_cm: None,
+            };
+            let endpoints = coefficients[..=upstream + 1].windows(2).rev();
+            for (length, pair) in path.segment_lengths().zip(endpoints) {
+                intensity = two_endpoint_segment(intensity, &pair[1], &pair[0], length, limit)?;
+            }
+            self.intensities[target] = Some(intensity);
+            return Ok(intensity);
+        }
+        anyhow::bail!("no available upstream intensity stencil")
+    }
+
+    /// Returns the available intensities in the host's index order.
+    #[must_use]
+    pub fn intensities(&self) -> &[Option<f64>] {
+        &self.intensities
     }
 }
 
