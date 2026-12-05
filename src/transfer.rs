@@ -5,6 +5,82 @@ use anyhow::ensure;
 
 use crate::line::LineCoefficients;
 
+/// The path from an available upstream intensity stencil to the current point.
+pub struct ShortCharacteristic<'a> {
+    upstream_distances_cm: &'a [f64],
+    downstream_distance_cm: Option<f64>,
+}
+
+impl<'a> ShortCharacteristic<'a> {
+    /// Selects the nearest upstream crossing with a complete intensity stencil.
+    /// Supply distances in cm measured from the current point, nearest first.
+    /// Each availability flag indicates whether all samples of that crossing's
+    /// stencil can be used. Supply the first downwind crossing distance when
+    /// a downstream source sample is available for quadratic integration.
+    ///
+    /// # Errors
+    ///
+    /// Requires one flag per crossing, strictly increasing upstream distances,
+    /// finite positive distances, and at least one complete upstream stencil.
+    pub fn new(
+        upstream_distances_cm: &'a [f64],
+        stencil_available: &[bool],
+        downstream_distance_cm: Option<f64>,
+    ) -> Result<Self> {
+        ensure!(
+            upstream_distances_cm.len() == stencil_available.len(),
+            "upstream crossings and stencil flags differ in count"
+        );
+        ensure!(
+            upstream_distances_cm
+                .iter()
+                .all(|&distance| distance.is_finite() && distance > 0.0)
+                && upstream_distances_cm
+                    .windows(2)
+                    .all(|pair| pair[0] < pair[1]),
+            "invalid upstream crossing distances"
+        );
+        ensure!(
+            downstream_distance_cm.is_none_or(|distance| distance.is_finite() && distance > 0.0),
+            "invalid downstream crossing distance"
+        );
+        let Some(upstream) = stencil_available.iter().position(|&available| available) else {
+            anyhow::bail!("no available upstream intensity stencil");
+        };
+        Ok(Self {
+            upstream_distances_cm: &upstream_distances_cm[..=upstream],
+            downstream_distance_cm,
+        })
+    }
+
+    /// Returns the selected upstream crossing's index in the input slices.
+    #[must_use]
+    pub fn upstream(&self) -> usize {
+        self.upstream_distances_cm.len() - 1
+    }
+
+    /// Returns segment lengths in cm, in propagation order toward the current
+    /// point. All crossings between the selected crossing and the current point
+    /// serve as segment endpoints.
+    pub fn segment_lengths(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
+        (0..self.upstream_distances_cm.len()).rev().map(|index| {
+            let downstream = if index == 0 {
+                0.0
+            } else {
+                self.upstream_distances_cm[index - 1]
+            };
+            self.upstream_distances_cm[index] - downstream
+        })
+    }
+
+    /// Returns the distance in cm from the current point to the first downwind
+    /// crossing, when a downstream source sample is available.
+    #[must_use]
+    pub fn downstream_distance(&self) -> Option<f64> {
+        self.downstream_distance_cm
+    }
+}
+
 /// Interpolation of the incident specific intensity at an upstream crossing.
 pub struct UpwindInterpolation {
     fractions: [f64; 3],
