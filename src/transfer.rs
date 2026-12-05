@@ -5,6 +5,60 @@ use anyhow::ensure;
 
 use crate::line::LineCoefficients;
 
+/// Interpolation of the incident specific intensity at an upstream crossing.
+pub struct UpwindInterpolation {
+    fractions: [f64; 3],
+}
+
+impl UpwindInterpolation {
+    /// Prepares linear interpolation in position along the crossing surface,
+    /// local direction cosine, and local azimuth, in that order.
+    /// Each fraction runs from the first sample to the second on its axis.
+    ///
+    /// # Errors
+    ///
+    /// Requires all fractions in $[0,1]$.
+    pub fn linear(fractions: [f64; 3]) -> Result<Self> {
+        ensure!(
+            fractions
+                .iter()
+                .all(|fraction| (0.0..=1.0).contains(fraction)),
+            "invalid upstream interpolation fraction"
+        );
+        Ok(Self { fractions })
+    }
+
+    /// Interpolates the eight samples indexed by position, direction cosine,
+    /// and azimuth. The result retains the input intensity units.
+    ///
+    /// # Errors
+    ///
+    /// Requires finite nonnegative intensities.
+    pub fn intensity(&self, samples: [[[f64; 2]; 2]; 2]) -> Result<f64> {
+        ensure!(
+            samples
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|&value| value.is_finite() && value >= 0.0),
+            "invalid upstream intensity"
+        );
+        let [position, direction_cosine, azimuth] = self.fractions;
+        let interpolate = |[first, second]: [f64; 2], fraction: f64| {
+            if fraction <= 0.5 {
+                fraction.mul_add(second - first, first)
+            } else {
+                (1.0 - fraction).mul_add(first - second, second)
+            }
+        };
+        let along_surface = samples.map(|directions| {
+            let azimuth_samples = directions.map(|pair| interpolate(pair, azimuth));
+            interpolate(azimuth_samples, direction_cosine)
+        });
+        Ok(interpolate(along_surface, position))
+    }
+}
+
 /// Mean transmission from uniformly distributed emission sites to the exit.
 pub(crate) fn mean_transmission(tau: f64) -> f64 {
     if tau == 0.0 {
