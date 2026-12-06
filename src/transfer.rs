@@ -101,7 +101,80 @@ impl DirectionalSweep {
         upstream_distances_cm: &[f64],
         coefficients: &[LineCoefficients],
         limit: EmissionLimit,
+        upstream_intensity: impl FnMut(usize, &[Option<f64>]) -> Result<Option<f64>>,
+    ) -> Result<f64> {
+        self.advance_with(
+            target,
+            upstream_distances_cm,
+            coefficients,
+            upstream_intensity,
+            |mut intensity, path, samples| {
+                for (length, pair) in path.segment_lengths().zip(samples.windows(2).rev()) {
+                    intensity = two_endpoint_segment(intensity, &pair[1], &pair[0], length, limit);
+                }
+                intensity
+            },
+        )
+    }
+
+    /// Fills one target using [quadratic transfer](three_point_segment) along
+    /// the characteristic. Upstream distances, coefficients, and stencil
+    /// selection follow [`Self::advance`].
+    ///
+    /// Each segment uses the next crossing's coefficients as its third sample.
+    /// Supply the distance in cm beyond the target and the coefficients there
+    /// as `downstream`. With `None`, the final segment uses two-endpoint transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::advance`].
+    pub fn advance_quadratic(
+        &mut self,
+        target: usize,
+        upstream_distances_cm: &[f64],
+        coefficients: &[LineCoefficients],
+        downstream: Option<(f64, &LineCoefficients)>,
+        limit: EmissionLimit,
+        upstream_intensity: impl FnMut(usize, &[Option<f64>]) -> Result<Option<f64>>,
+    ) -> Result<f64> {
+        self.advance_with(
+            target,
+            upstream_distances_cm,
+            coefficients,
+            upstream_intensity,
+            |mut intensity, path, samples| {
+                let mut segments = path
+                    .segment_lengths()
+                    .zip(samples.windows(2).rev())
+                    .peekable();
+                while let Some((length, pair)) = segments.next() {
+                    let next = segments
+                        .peek()
+                        .map(|&(length, pair)| (length, &pair[0]))
+                        .or(downstream);
+                    intensity = if let Some((next_length, next_sample)) = next {
+                        three_point_segment(
+                            intensity,
+                            [&pair[1], &pair[0], next_sample],
+                            [length, next_length],
+                            limit,
+                        )
+                    } else {
+                        two_endpoint_segment(intensity, &pair[1], &pair[0], length, limit)
+                    };
+                }
+                intensity
+            },
+        )
+    }
+
+    fn advance_with(
+        &mut self,
+        target: usize,
+        upstream_distances_cm: &[f64],
+        coefficients: &[LineCoefficients],
         mut upstream_intensity: impl FnMut(usize, &[Option<f64>]) -> Result<Option<f64>>,
+        integrate: impl FnOnce(f64, &ShortCharacteristic<'_>, &[LineCoefficients]) -> f64,
     ) -> Result<f64> {
         ensure!(
             matches!(self.intensities.get(target), Some(None)),
@@ -113,17 +186,14 @@ impl DirectionalSweep {
         );
 
         for upstream in 0..upstream_distances_cm.len() {
-            let Some(mut intensity) = upstream_intensity(upstream, &self.intensities)? else {
+            let Some(incident) = upstream_intensity(upstream, &self.intensities)? else {
                 continue;
             };
             let path = ShortCharacteristic {
                 upstream_distances_cm: &upstream_distances_cm[..=upstream],
                 downstream_distance_cm: None,
             };
-            let endpoints = coefficients[..=upstream + 1].windows(2).rev();
-            for (length, pair) in path.segment_lengths().zip(endpoints) {
-                intensity = two_endpoint_segment(intensity, &pair[1], &pair[0], length, limit);
-            }
+            let intensity = integrate(incident, &path, &coefficients[..=upstream + 1]);
             ensure!(intensity.is_finite(), "unrepresentable sweep intensity");
             self.intensities[target] = Some(intensity);
             return Ok(intensity);
