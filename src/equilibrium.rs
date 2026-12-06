@@ -240,7 +240,7 @@ fn solve_with_rates(
     let mut rates = collisions.clone();
     for line in lines {
         let (u, l) = (line.upper, line.lower);
-        ensure!(u < n && l < n && u != l, "invalid transition {u} -> {l}");
+        ensure!(u < n && l < n, "invalid transition {u} -> {l}");
         rates[[u, l]] += line.downward;
         rates[[l, u]] += line.stimulated * (levels[u].weight / levels[l].weight);
     }
@@ -304,24 +304,18 @@ fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
     let mut balance = RMatrix::zeros((m, m));
     let mut inflow = RVector::zeros(m);
     for (row, &i) in active.iter().enumerate() {
-        let loss = rates.row(i).sum();
-        for (col, &j) in active.iter().enumerate() {
-            balance[(row, col)] = if i == j { loss } else { -rates[[j, i]] };
-        }
-        inflow[row] = rates[[anchor, i]];
-        let scale = balance
-            .row(row)
-            .fold(inflow[row], |peak, x| peak.max(x.abs()));
-        balance.row_mut(row).mapv_inplace(|v| v / scale);
-        inflow[row] /= scale;
-    }
-    ensure!(
-        balance
+        let outgoing = rates.row(i);
+        let from_anchor = rates[[anchor, i]];
+        let largest_outgoing = outgoing.iter().copied().fold(from_anchor, f64::max);
+        let scale = active
             .iter()
-            .chain(inflow.iter())
-            .all(|value| value.is_finite()),
-        "unrepresentable level balance"
-    );
+            .fold(largest_outgoing, |largest, &j| largest.max(rates[[j, i]]));
+        let loss = outgoing.iter().map(|rate| rate / scale).sum();
+        for (col, &j) in active.iter().enumerate() {
+            balance[(row, col)] = if i == j { loss } else { -rates[[j, i]] / scale };
+        }
+        inflow[row] = from_anchor / scale;
+    }
     let relative = balance
         .factorize_into()
         .context("level balance factorization failed")?
