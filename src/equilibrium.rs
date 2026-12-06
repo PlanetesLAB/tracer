@@ -1,14 +1,15 @@
-//! Optically thin statistical equilibrium in a prescribed radiation field.
+//! Statistical equilibrium in prescribed and iterated radiation fields.
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use anyhow::ensure;
 use codata::aliases::{C_CGS, H_CGS};
 use ndarray_linalg::{FactorizeInto, Solve};
 use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
 
-/// Radiative transition with a prescribed background at its line frequency.
+/// Radiative transition with photon occupation at its line frequency.
 #[derive(Clone, Copy, Debug)]
 pub struct RadiativeTransition {
     pub upper: usize,
@@ -18,6 +19,14 @@ pub struct RadiativeTransition {
     /// Dimensionless photon occupation $c^2 J_\nu/(2h\nu^3)$.
     /// Set to zero for spontaneous emission into vacuum.
     pub photon_occupation: f64,
+}
+
+/// Converged populations from ordinary Lambda iteration.
+pub struct LambdaEquilibrium {
+    /// Fractional populations in input cell and level order.
+    pub populations: Vec<RVector>,
+    /// Number of complete transport and population updates.
+    pub iterations: usize,
 }
 
 /// Converts mean specific intensity $J_\nu$ to photon occupation $c^2 J_\nu/(2h\nu^3)$.
@@ -53,6 +62,61 @@ pub fn optically_thin_populations(
         ensure!(u < n && l < n && u != l, "invalid transition {u} -> {l}");
     }
     solve_populations(levels, collisions, lines)
+}
+
+/// Solves nonlocal statistical equilibrium by ordinary Lambda iteration.
+/// Supply one collision matrix and one vector of initial population fractions
+/// per cell, using the shared level order. The transport callback receives the
+/// previous population field and returns radiative transitions with photon
+/// occupations in the same cell order.
+///
+/// After each transport pass, all cells are updated at fixed radiation rates.
+/// Convergence requires the largest absolute change in population fraction to
+/// be at most `tolerance`.
+///
+/// # Errors
+///
+/// Returns an error when the cell counts differ or `max_iterations` is reached.
+/// Propagates transport and equilibrium errors.
+pub fn lambda_iteration(
+    levels: &[Level],
+    collisions: &[RMatrix],
+    mut populations: Vec<RVector>,
+    mut transport: impl FnMut(&[RVector]) -> Result<Vec<Vec<RadiativeTransition>>>,
+    tolerance: f64,
+    max_iterations: usize,
+) -> Result<LambdaEquilibrium> {
+    for iterations in 1..=max_iterations {
+        let radiation = transport(&populations)?;
+        ensure!(
+            radiation.len() == populations.len() && collisions.len() == populations.len(),
+            "expected one population vector, collision matrix, and transition list per cell"
+        );
+        let next = collisions
+            .iter()
+            .zip(&radiation)
+            .enumerate()
+            .map(|(cell, (rates, lines))| {
+                optically_thin_populations(levels, rates, lines)
+                    .with_context(|| format!("solving level populations in cell {cell}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let converged = populations.iter().zip(&next).all(|(old, new)| {
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(new)
+                    .all(|(old, new)| (new - old).abs() <= tolerance)
+        });
+        if converged {
+            return Ok(LambdaEquilibrium {
+                populations: next,
+                iterations,
+            });
+        }
+        populations = next;
+    }
+    bail!("Lambda iteration did not converge in {max_iterations} updates")
 }
 
 pub(crate) fn solve_populations(
