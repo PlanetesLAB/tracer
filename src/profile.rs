@@ -1,5 +1,6 @@
 //! Doppler-shifted emission and absorption of isolated and blended Gaussian lines.
 
+use std::f64::consts::PI;
 use std::ops::Range;
 
 use anyhow::Result;
@@ -22,6 +23,15 @@ pub enum GaussianProfile {
 pub struct GaussianTable {
     spacing: f64,
     samples: Vec<f64>,
+}
+
+/// Specific intensities in one direction on the shared channel grid.
+pub struct DirectionalSpectrum<'a> {
+    /// Projected gas velocity in $\mathrm{cm\,s^{-1}}$, positive toward the observer.
+    pub projected_velocity: f64,
+    /// Solid angle represented by the spectrum, in steradians.
+    pub solid_angle: f64,
+    pub intensities: &'a [f64],
 }
 
 /// One transition contributing to a blend in a single cell.
@@ -130,13 +140,55 @@ impl GaussianProfile {
         projected_gas_velocity: f64,
     ) -> LineCoefficients {
         let offset = (channel_velocity - projected_gas_velocity) / width.b();
-        let factor = match self {
-            Self::Analytic => (-offset.powi(2)).exp(),
-            Self::Tabulated(table) => table.sample(offset),
-        };
+        let factor = self.relative_weight(offset);
         LineCoefficients {
             emissivity: factor * centre.emissivity,
             absorption: factor * centre.absorption,
+        }
+    }
+
+    /// Computes the profile-weighted mean specific intensity over all directions.
+    /// Supply $(v_{\rm channel},\Delta v)$ quadrature pairs in $\mathrm{cm\,s^{-1}}$,
+    /// with the same velocity convention as [`Self::coefficients`].
+    /// Each direction's profile is normalized on the supplied channels.
+    /// The solid angles sum to $4\pi$, including any symmetry factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an intensity slice differs in length from the
+    /// channel grid or a direction has zero sampled profile weight.
+    pub fn mean_intensity(
+        &self,
+        width: DopplerWidth,
+        channels: &[(f64, f64)],
+        directions: &[DirectionalSpectrum<'_>],
+    ) -> Result<f64> {
+        let mut mean = 0.0;
+        for direction in directions {
+            ensure!(
+                direction.intensities.len() == channels.len(),
+                "spectrum and channel grid differ in length"
+            );
+            let (mut weighted_intensity, mut normalization) = (0.0, 0.0);
+            for (&(velocity, bandwidth), &intensity) in channels.iter().zip(direction.intensities) {
+                let offset = (velocity - direction.projected_velocity) / width.b();
+                let weight = bandwidth * self.relative_weight(offset);
+                weighted_intensity += weight * intensity;
+                normalization += weight;
+            }
+            ensure!(
+                normalization > 0.0,
+                "direction has no sampled profile weight"
+            );
+            mean += (direction.solid_angle / (4.0 * PI)) * (weighted_intensity / normalization);
+        }
+        Ok(mean)
+    }
+
+    fn relative_weight(&self, offset: f64) -> f64 {
+        match self {
+            Self::Analytic => (-offset.powi(2)).exp(),
+            Self::Tabulated(table) => table.sample(offset),
         }
     }
 
