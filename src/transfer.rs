@@ -364,6 +364,30 @@ pub fn constant_segment(incident: f64, emissivity: f64, absorption: f64, length:
     transmitted + emitted
 }
 
+/// Averages specific intensity along a uniform segment, starting with the
+/// incident intensity at its entrance. Supply the total emissivity, including
+/// any scattering contribution. Units follow [`constant_segment`].
+///
+/// At zero extinction the mean is $I_{\mathrm{incident}} + j_\nu L/2$.
+#[must_use]
+pub fn mean_segment_intensity(incident: f64, emissivity: f64, absorption: f64, length: f64) -> f64 {
+    let tau = absorption * length;
+    let transmission = mean_transmission(tau);
+    let emission_length = if tau.abs() <= 0.125 {
+        // Expand the path-averaged emission to retain the thin limit.
+        let mut term = 0.5;
+        let mut weight = term;
+        for order in 3..=11 {
+            term *= -tau / f64::from(order);
+            weight += term;
+        }
+        length * weight
+    } else {
+        (1.0 - transmission) / absorption
+    };
+    incident.mul_add(transmission, emissivity * emission_length)
+}
+
 /// Treatment of the interpolated emission in a formal transfer step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmissionLimit {
