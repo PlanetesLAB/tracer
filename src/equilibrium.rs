@@ -1,5 +1,8 @@
 //! Statistical equilibrium in prescribed and iterated radiation fields.
 
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
@@ -82,6 +85,23 @@ pub fn optically_thin_populations(
 /// Convergence requires the largest absolute change in population fraction to
 /// be at most `tolerance`.
 ///
+/// # Ng acceleration
+///
+/// Ng extrapolates the populations toward their fixed point using four
+/// consecutive solves. A least-squares fit over all cells and levels chooses
+/// one pair of coefficients to minimize the estimated change between iterates.
+/// Those coefficients combine the three most recent population fields.
+/// See [Ng (1974)](https://scixplorer.org/abs/1974JChPh..61.2680N) for the original
+/// method and [Olson et al. (1986), Section 5](https://scixplorer.org/abs/1986JQSRT..35..431O)
+/// for the line-transfer formulation.
+///
+/// Set `ng_interval` to `Some(n)` to attempt extrapolation at multiples of `n`
+/// completed updates when four solved fields are available. `None` disables
+/// it. If the fit is rank-deficient or yields invalid fractions, the solver
+/// continues from the latest solved field. An accepted extrapolation starts a
+/// fresh history and supplies the populations for the next transport pass.
+/// The solver tests convergence after the subsequent population update.
+///
 /// # Errors
 ///
 /// Returns an error when the cell counts differ or `max_iterations` is reached.
@@ -93,7 +113,9 @@ pub fn lambda_iteration<T: Into<RadiativeRates>>(
     mut transport: impl FnMut(&[RVector]) -> Result<Vec<Vec<T>>>,
     tolerance: f64,
     max_iterations: usize,
+    ng_interval: Option<NonZeroUsize>,
 ) -> Result<LambdaEquilibrium> {
+    let mut history: VecDeque<Vec<RVector>> = VecDeque::new();
     for iterations in 1..=max_iterations {
         let radiation = transport(&populations)?;
         ensure!(
@@ -122,9 +144,75 @@ pub fn lambda_iteration<T: Into<RadiativeRates>>(
                 iterations,
             });
         }
+        if let Some(interval) = ng_interval {
+            if history.len() == 3 {
+                if iterations.is_multiple_of(interval.get())
+                    && let Some(extrapolated) =
+                        ng_extrapolate([&next, &history[2], &history[1], &history[0]])
+                {
+                    history.clear();
+                    populations = extrapolated;
+                    continue;
+                }
+                history.pop_front();
+            }
+            history.push_back(next.clone());
+        }
         populations = next;
     }
     bail!("Lambda iteration did not converge in {max_iterations} updates")
+}
+
+fn ng_extrapolate([current, previous, older, oldest]: [&[RVector]; 4]) -> Option<Vec<RVector>> {
+    let mut d1_squared = 0.0;
+    let mut d2_squared = 0.0;
+    let mut d1_d2 = 0.0;
+    let mut d0_d1 = 0.0;
+    let mut d0_d2 = 0.0;
+    for (((x0, x1), x2), x3) in current
+        .iter()
+        .flatten()
+        .zip(previous.iter().flatten())
+        .zip(older.iter().flatten())
+        .zip(oldest.iter().flatten())
+    {
+        let d0 = x0 - x1;
+        let d1 = d0 - (x1 - x2);
+        let d2 = d0 - (x2 - x3);
+        d1_squared += d1 * d1;
+        d2_squared += d2 * d2;
+        d1_d2 += d1 * d2;
+        d0_d1 += d0 * d1;
+        d0_d2 += d0 * d2;
+    }
+    let diagonal_product = d1_squared * d2_squared;
+    let determinant = diagonal_product - d1_d2 * d1_d2;
+    if determinant <= f64::EPSILON * diagonal_product {
+        return None;
+    }
+    let a = (d0_d1 * d2_squared - d0_d2 * d1_d2) / determinant;
+    let b = (d1_squared * d0_d2 - d1_d2 * d0_d1) / determinant;
+
+    current
+        .iter()
+        .zip(previous)
+        .zip(older)
+        .map(|((current, previous), older)| {
+            let mut fractions = RVector::from_iter(
+                current
+                    .iter()
+                    .zip(previous)
+                    .zip(older)
+                    .map(|((&x0, &x1), &x2)| x0 + a * (x1 - x0) + b * (x2 - x0)),
+            );
+            let total = fractions.sum();
+            if total == 0.0 || fractions.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                return None;
+            }
+            fractions /= total;
+            Some(fractions)
+        })
+        .collect()
 }
 
 /// Radiative rate contributions from an ordinary or diagonal Lambda transition.
