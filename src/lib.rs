@@ -6,6 +6,7 @@ pub mod collision;
 pub mod continuum;
 pub mod equilibrium;
 pub mod escape;
+pub mod iteration;
 pub mod line;
 pub mod observable;
 pub mod profile;

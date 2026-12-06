@@ -12,6 +12,8 @@ use ndarray_linalg::{FactorizeInto, Solve};
 use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
 
+use crate::iteration::ng_coefficients;
+
 /// Radiative transition with photon occupation at its line frequency.
 #[derive(Clone, Copy, Debug)]
 pub struct RadiativeTransition {
@@ -164,34 +166,14 @@ pub fn lambda_iteration<T: Into<RadiativeRates>>(
 }
 
 fn ng_extrapolate([current, previous, older, oldest]: [&[RVector]; 4]) -> Option<Vec<RVector>> {
-    let mut d1_squared = 0.0;
-    let mut d2_squared = 0.0;
-    let mut d1_d2 = 0.0;
-    let mut d0_d1 = 0.0;
-    let mut d0_d2 = 0.0;
-    for (((x0, x1), x2), x3) in current
+    let samples = current
         .iter()
         .flatten()
         .zip(previous.iter().flatten())
         .zip(older.iter().flatten())
         .zip(oldest.iter().flatten())
-    {
-        let d0 = x0 - x1;
-        let d1 = d0 - (x1 - x2);
-        let d2 = d0 - (x2 - x3);
-        d1_squared += d1 * d1;
-        d2_squared += d2 * d2;
-        d1_d2 += d1 * d2;
-        d0_d1 += d0 * d1;
-        d0_d2 += d0 * d2;
-    }
-    let diagonal_product = d1_squared * d2_squared;
-    let determinant = diagonal_product - d1_d2 * d1_d2;
-    if determinant <= f64::EPSILON * diagonal_product {
-        return None;
-    }
-    let a = (d0_d1 * d2_squared - d0_d2 * d1_d2) / determinant;
-    let b = (d1_squared * d0_d2 - d1_d2 * d0_d1) / determinant;
+        .map(|(((&x0, &x1), &x2), &x3)| ([x0, x1, x2, x3], 1.0));
+    let [a, b] = ng_coefficients(samples)?;
 
     current
         .iter()
