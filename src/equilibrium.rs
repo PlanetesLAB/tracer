@@ -21,7 +21,21 @@ pub struct RadiativeTransition {
     pub photon_occupation: f64,
 }
 
-/// Converged populations from ordinary Lambda iteration.
+/// Radiative transition for diagonal Lambda acceleration of an isolated line.
+#[derive(Clone, Copy, Debug)]
+pub struct DiagonalLambdaTransition {
+    pub upper: usize,
+    pub lower: usize,
+    /// Spontaneous emission rate in $\mathrm{s^{-1}}$.
+    pub einstein_a: f64,
+    /// Complement of the local Lambda diagonal, $1-\Lambda^*$.
+    pub escape_fraction: f64,
+    /// Photon occupation from the formal solution after subtracting the
+    /// local diagonal contribution of the previous population field.
+    pub nonlocal_photon_occupation: f64,
+}
+
+/// Converged populations from Lambda iteration.
 pub struct LambdaEquilibrium {
     /// Fractional populations in input cell and level order.
     pub populations: Vec<RVector>,
@@ -52,23 +66,17 @@ pub fn optically_thin_populations(
     collisions: &RMatrix,
     lines: &[RadiativeTransition],
 ) -> Result<RVector> {
-    let n = levels.len();
-    ensure!(
-        n > 0 && collisions.dim() == (n, n),
-        "collision matrix does not match a nonempty level list"
-    );
-    for line in lines {
-        let (u, l) = (line.upper, line.lower);
-        ensure!(u < n && l < n && u != l, "invalid transition {u} -> {l}");
-    }
-    solve_populations(levels, collisions, lines)
+    solve_with_rates(levels, collisions, lines.iter().copied().map(Into::into))
 }
 
-/// Solves nonlocal statistical equilibrium by ordinary Lambda iteration.
+/// Solves nonlocal statistical equilibrium by Lambda iteration.
 /// Supply one collision matrix and one vector of initial population fractions
 /// per cell, using the shared level order. The transport callback receives the
-/// previous population field and returns radiative transitions with photon
-/// occupations in the same cell order.
+/// previous population field and returns transitions in the same cell order.
+///
+/// Return [`RadiativeTransition`] for ordinary iteration or
+/// [`DiagonalLambdaTransition`] for accelerated iteration with isolated lines.
+/// Evaluate the diagonal at the previous opacity.
 ///
 /// After each transport pass, all cells are updated at fixed radiation rates.
 /// Convergence requires the largest absolute change in population fraction to
@@ -78,11 +86,11 @@ pub fn optically_thin_populations(
 ///
 /// Returns an error when the cell counts differ or `max_iterations` is reached.
 /// Propagates transport and equilibrium errors.
-pub fn lambda_iteration(
+pub fn lambda_iteration<T: Into<RadiativeRates>>(
     levels: &[Level],
     collisions: &[RMatrix],
     mut populations: Vec<RVector>,
-    mut transport: impl FnMut(&[RVector]) -> Result<Vec<Vec<RadiativeTransition>>>,
+    mut transport: impl FnMut(&[RVector]) -> Result<Vec<Vec<T>>>,
     tolerance: f64,
     max_iterations: usize,
 ) -> Result<LambdaEquilibrium> {
@@ -94,10 +102,10 @@ pub fn lambda_iteration(
         );
         let next = collisions
             .iter()
-            .zip(&radiation)
+            .zip(radiation)
             .enumerate()
             .map(|(cell, (rates, lines))| {
-                optically_thin_populations(levels, rates, lines)
+                solve_with_rates(levels, rates, lines.into_iter().map(Into::into))
                     .with_context(|| format!("solving level populations in cell {cell}"))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -119,19 +127,52 @@ pub fn lambda_iteration(
     bail!("Lambda iteration did not converge in {max_iterations} updates")
 }
 
-pub(crate) fn solve_populations(
+/// Radiative rate contributions from an ordinary or diagonal Lambda transition.
+pub struct RadiativeRates {
+    upper: usize,
+    lower: usize,
+    downward: f64,
+    stimulated: f64,
+}
+
+impl From<RadiativeTransition> for RadiativeRates {
+    fn from(line: RadiativeTransition) -> Self {
+        Self {
+            upper: line.upper,
+            lower: line.lower,
+            downward: line.einstein_a * (1.0 + line.photon_occupation),
+            stimulated: line.einstein_a * line.photon_occupation,
+        }
+    }
+}
+
+impl From<DiagonalLambdaTransition> for RadiativeRates {
+    fn from(line: DiagonalLambdaTransition) -> Self {
+        Self {
+            upper: line.upper,
+            lower: line.lower,
+            downward: line.einstein_a * (line.escape_fraction + line.nonlocal_photon_occupation),
+            stimulated: line.einstein_a * line.nonlocal_photon_occupation,
+        }
+    }
+}
+
+fn solve_with_rates(
     levels: &[Level],
     collisions: &RMatrix,
-    lines: &[RadiativeTransition],
+    lines: impl Iterator<Item = RadiativeRates>,
 ) -> Result<RVector> {
+    let n = levels.len();
+    ensure!(
+        n > 0 && collisions.dim() == (n, n),
+        "collision matrix does not match a nonempty level list"
+    );
     let mut rates = collisions.clone();
     for line in lines {
         let (u, l) = (line.upper, line.lower);
-        let downward = rates[[u, l]] + line.einstein_a * (1.0 + line.photon_occupation);
-        let upward = rates[[l, u]]
-            + line.einstein_a * line.photon_occupation * (levels[u].weight / levels[l].weight);
-        rates[[u, l]] = downward;
-        rates[[l, u]] = upward;
+        ensure!(u < n && l < n && u != l, "invalid transition {u} -> {l}");
+        rates[[u, l]] += line.downward;
+        rates[[l, u]] += line.stimulated * (levels[u].weight / levels[l].weight);
     }
     // Self-rates never enter the population balance.
     rates.diag_mut().fill(0.0);

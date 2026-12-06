@@ -6,7 +6,7 @@ use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
 
 use crate::equilibrium::RadiativeTransition;
-use crate::equilibrium::{optically_thin_populations, solve_populations};
+use crate::equilibrium::optically_thin_populations;
 use crate::escape::EscapeGeometry;
 use crate::line::DopplerWidth;
 use crate::line::absorption_cross_section;
@@ -79,7 +79,7 @@ pub fn trapped_populations(
             );
             adjusted.einstein_a = line.einstein_a * escape;
         }
-        let candidate = solve_populations(levels, collisions, &effective)?;
+        let candidate = optically_thin_populations(levels, collisions, &effective)?;
         let populations_stable = populations
             .iter()
             .zip(&candidate)
