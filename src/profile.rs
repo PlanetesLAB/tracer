@@ -42,6 +42,14 @@ pub struct BlendComponent {
     pub velocity_offset: f64,
 }
 
+/// One transition contributing to a frequency-grid blend in a single cell.
+pub struct FrequencyBlendComponent {
+    /// Rest frequency in Hz.
+    pub rest_frequency_hz: f64,
+    pub centre: LineCoefficients,
+    pub width: DopplerWidth,
+}
+
 /// Transitions whose spectral windows overlap that of one reference line.
 pub struct BlendWindow {
     first: usize,
@@ -219,6 +227,62 @@ impl GaussianProfile {
             total.absorption += line.absorption;
         }
         total
+    }
+
+    /// Accumulates blended line emissivity and signed absorption on an ascending
+    /// frequency grid in Hz, using each transition's own rest frequency and
+    /// Doppler width $\Delta\nu_i=\nu_i b_i/c$.
+    ///
+    /// Projected gas velocity is in $\mathrm{cm\,s^{-1}}$, positive toward the
+    /// observer. Analytic profiles are evaluated within $8\,\Delta\nu_i$ of each
+    /// shifted centre ($\exp(-64)\approx1.6\times10^{-28}$).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocation fails.
+    pub fn blended_coefficients_on_grid(
+        &self,
+        components: &[FrequencyBlendComponent],
+        frequencies_hz: &[f64],
+        projected_gas_velocity: f64,
+    ) -> Result<Vec<LineCoefficients>> {
+        let mut totals = Vec::new();
+        totals.try_reserve_exact(frequencies_hz.len())?;
+        totals.resize_with(frequencies_hz.len(), || LineCoefficients {
+            emissivity: 0.0,
+            absorption: 0.0,
+        });
+        if frequencies_hz.is_empty() {
+            return Ok(totals);
+        }
+        let shift = 1.0 + projected_gas_velocity / C_CGS;
+        let support_widths = match self {
+            Self::Analytic => 8.0,
+            Self::Tabulated(table) => {
+                #[allow(clippy::cast_precision_loss)]
+                let count = table.samples.len() as f64;
+                count * table.spacing
+            }
+        };
+        for component in components {
+            let delta_nu = component.rest_frequency_hz * (component.width.b() / C_CGS);
+            let shifted = component.rest_frequency_hz * shift;
+            let half_span = support_widths * delta_nu;
+            let lower = frequencies_hz.partition_point(|&nu| nu < shifted - half_span);
+            let upper =
+                lower + frequencies_hz[lower..].partition_point(|&nu| nu <= shifted + half_span);
+            for (slot, &nu) in totals[lower..upper]
+                .iter_mut()
+                .zip(&frequencies_hz[lower..upper])
+            {
+                let factor = self.relative_weight((nu - shifted) / delta_nu);
+                if factor > 0.0 {
+                    slot.emissivity += factor * component.centre.emissivity;
+                    slot.absorption += factor * component.centre.absorption;
+                }
+            }
+        }
+        Ok(totals)
     }
 }
 
@@ -433,4 +497,87 @@ pub fn transmit_stellar_spectrum(
         tau = absorption.mul_add(segment.length, tau);
     }
     transmitted_intensity(incident, tau)
+}
+
+#[cfg(test)]
+mod tests {
+    use codata::aliases::C_CGS;
+
+    use crate::line::{DopplerWidth, LineCoefficients};
+    use crate::profile::{FrequencyBlendComponent, GaussianProfile};
+
+    #[test]
+    fn frequency_grid_preserves_per_line_doppler_widths() {
+        let width = DopplerWidth::from_b(2.0e5).unwrap();
+        let nu_red = C_CGS / 16.0e-4;
+        let nu_blue = C_CGS / 13.0e-4;
+        let components = [
+            FrequencyBlendComponent {
+                rest_frequency_hz: nu_red,
+                centre: LineCoefficients {
+                    emissivity: 1.5,
+                    absorption: 0.4,
+                },
+                width,
+            },
+            FrequencyBlendComponent {
+                rest_frequency_hz: nu_blue,
+                centre: LineCoefficients {
+                    emissivity: 2.5,
+                    absorption: 0.8,
+                },
+                width,
+            },
+        ];
+        let dnu_red = nu_red * (width.b() / C_CGS);
+        let dnu_blue = nu_blue * (width.b() / C_CGS);
+        let grid = [
+            nu_red - dnu_red,
+            nu_red,
+            nu_red + 0.5 * dnu_red,
+            nu_blue - dnu_blue,
+            nu_blue,
+            nu_blue + 0.5 * dnu_blue,
+        ];
+        let out = GaussianProfile::Analytic
+            .blended_coefficients_on_grid(&components, &grid, 0.0)
+            .unwrap();
+        assert!((out[0].absorption - 0.4 * (-1.0_f64).exp()).abs() < 1e-10);
+        assert!((out[1].emissivity - 1.5).abs() < 1e-15);
+        assert!((out[2].absorption - 0.4 * (-0.25_f64).exp()).abs() < 1e-10);
+        assert!((out[3].absorption - 0.8 * (-1.0_f64).exp()).abs() < 1e-10);
+        assert!((out[4].emissivity - 2.5).abs() < 1e-15);
+        assert!((out[5].absorption - 0.8 * (-0.25_f64).exp()).abs() < 1e-10);
+    }
+
+    #[test]
+    fn frequency_grid_shifts_with_gas_velocity_and_supports_tabulated_profile() {
+        let width = DopplerWidth::from_b(1.0e5).unwrap();
+        let rest = 2.0e13;
+        let gas_v = 3.0e5;
+        let shifted = rest * (1.0 + gas_v / C_CGS);
+        let delta_nu = rest * (width.b() / C_CGS);
+        let components = [FrequencyBlendComponent {
+            rest_frequency_hz: rest,
+            centre: LineCoefficients {
+                emissivity: 3.0,
+                absorption: 1.2,
+            },
+            width,
+        }];
+        let grid = [
+            shifted - 0.4375 * delta_nu,
+            shifted,
+            shifted + 5.0 * delta_nu,
+        ];
+        let profile = GaussianProfile::tabulated(0.125, 30).unwrap();
+        let out = profile
+            .blended_coefficients_on_grid(&components, &grid, gas_v)
+            .unwrap();
+        let expected_mid =
+            profile.coefficients(&components[0].centre, width, -0.4375 * width.b(), 0.0);
+        assert!((out[0].absorption - expected_mid.absorption).abs() < 1e-15);
+        assert!((out[1].emissivity - 3.0).abs() < 1e-15);
+        assert_eq!(out[2].absorption, 0.0);
+    }
 }
