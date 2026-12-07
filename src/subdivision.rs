@@ -7,6 +7,37 @@ use anyhow::ensure;
 
 use crate::line::DopplerWidth;
 
+/// Spatial subdivision strategy selected for a moving-gas ray segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubdivisionMethod {
+    /// Single unsplit segment evaluated at its midpoint.
+    None,
+    /// Equal-length subsegments ([`uniform_velocity_subdivision`]).
+    Uniform,
+    /// Channel-centred refinement around resonance ([`resonance_subdivision`]).
+    Resonance,
+}
+
+impl SubdivisionMethod {
+    /// Recommends a subdivision strategy from the velocity span $|\Delta v|$
+    /// and local Doppler width $b$ in the same velocity units.
+    ///
+    /// Selects [`Self::None`] for $|\Delta v|/b\le0.2$, [`Self::Uniform`] for
+    /// $0.2<|\Delta v|/b<10$, and [`Self::Resonance`] for $|\Delta v|/b\ge10$.
+    /// Callers may construct any variant explicitly.
+    #[must_use]
+    pub fn select(velocity_span: f64, doppler_b: f64) -> Self {
+        let ratio = velocity_span.abs() / doppler_b;
+        if ratio <= 0.2 {
+            Self::None
+        } else if ratio < 10.0 {
+            Self::Uniform
+        } else {
+            Self::Resonance
+        }
+    }
+}
+
 /// Divides a ray segment into equal lengths using the projected velocity span,
 /// the narrowest supplied Doppler width, and the velocity resolution of the
 /// profile. All velocities are in $\mathrm{cm\,s^{-1}}$ and the length is in cm.
@@ -87,4 +118,25 @@ pub fn resonance_subdivision(
         }
     });
     once(0.0).chain(interior).chain(once(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubdivisionMethod;
+
+    #[test]
+    fn subdivision_selector_follows_velocity_shear_regimes() {
+        assert_eq!(
+            SubdivisionMethod::select(0.1e5, 1.0e5),
+            SubdivisionMethod::None
+        );
+        assert_eq!(
+            SubdivisionMethod::select(2.0e5, 1.0e5),
+            SubdivisionMethod::Uniform
+        );
+        assert_eq!(
+            SubdivisionMethod::select(15.0e5, 1.0e5),
+            SubdivisionMethod::Resonance
+        );
+    }
 }

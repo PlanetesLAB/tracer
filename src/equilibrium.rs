@@ -42,6 +42,80 @@ pub struct DiagonalLambdaTransition {
     pub nonlocal_photon_occupation: f64,
 }
 
+/// Excitation model selected for a local medium.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExcitationMethod {
+    /// Local thermodynamic equilibrium populations.
+    Lte,
+    /// Optically thin statistical equilibrium with prescribed radiation.
+    OpticallyThin,
+    /// Escape-probability statistical equilibrium with local line trapping.
+    EscapeProbability,
+}
+
+impl ExcitationMethod {
+    /// Recommends a local excitation method from the collision-to-radiative
+    /// ratio $C_{ul}/A_{ul}$ and estimated line-centre optical depth $\tau$.
+    ///
+    /// Selects LTE when $(C_{ul}/A_{ul})\max(1,\tau)\ge100$, optically thin
+    /// statistical equilibrium when $\tau\le0.01$, and escape-probability
+    /// trapping otherwise. Callers may construct any variant explicitly.
+    #[must_use]
+    pub fn select(collision_to_radiative: f64, optical_depth: f64) -> Self {
+        let tau = optical_depth.abs();
+        if collision_to_radiative * tau.max(1.0) >= 100.0 {
+            Self::Lte
+        } else if tau <= 0.01 {
+            Self::OpticallyThin
+        } else {
+            Self::EscapeProbability
+        }
+    }
+}
+
+/// Nonlocal statistical-equilibrium iteration scheme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterationMethod {
+    /// Ordinary Lambda iteration with optional Ng acceleration interval.
+    Ordinary { ng_interval: Option<NonZeroUsize> },
+    /// Diagonal accelerated Lambda iteration with optional Ng acceleration interval.
+    DiagonalAli { ng_interval: Option<NonZeroUsize> },
+}
+
+impl IterationMethod {
+    /// Recommends an iteration scheme from the total line optical depth $\tau$
+    /// and collisional thermalization parameter $\epsilon=C_{ul}/(A_{ul}+C_{ul})$.
+    ///
+    /// Selects ordinary Lambda iteration with 4-step Ng acceleration for
+    /// $\tau<1$, diagonal ALI with 8-step Ng acceleration for moderate-to-high
+    /// optical depth, and monotonic diagonal ALI without Ng in the extreme
+    /// scattering regime ($\tau\ge500$ and $\epsilon\le10^{-3}$). Callers may
+    /// construct any variant explicitly.
+    #[must_use]
+    pub fn select(optical_depth: f64, thermalization: f64) -> Self {
+        let tau = optical_depth.abs();
+        if tau < 1.0 {
+            Self::Ordinary {
+                ng_interval: NonZeroUsize::new(4),
+            }
+        } else if tau >= 500.0 && thermalization <= 1e-3 {
+            Self::DiagonalAli { ng_interval: None }
+        } else {
+            Self::DiagonalAli {
+                ng_interval: NonZeroUsize::new(8),
+            }
+        }
+    }
+
+    /// Returns the configured Ng acceleration interval, if enabled.
+    #[must_use]
+    pub const fn ng_interval(self) -> Option<NonZeroUsize> {
+        match self {
+            Self::Ordinary { ng_interval } | Self::DiagonalAli { ng_interval } => ng_interval,
+        }
+    }
+}
+
 /// Converged populations from Lambda iteration.
 pub struct LambdaEquilibrium {
     /// Fractional populations in input cell and level order.
@@ -547,9 +621,50 @@ fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use planetes_ext::types::RMatrix;
 
     use super::stationary_populations;
+    use super::{ExcitationMethod, IterationMethod};
+
+    #[test]
+    fn selectors_match_benchmark_regimes() {
+        assert_eq!(
+            ExcitationMethod::select(100.0, 0.001),
+            ExcitationMethod::Lte
+        );
+        assert_eq!(ExcitationMethod::select(10.0, 10.0), ExcitationMethod::Lte);
+        assert_eq!(
+            ExcitationMethod::select(0.1, 0.005),
+            ExcitationMethod::OpticallyThin
+        );
+        assert_eq!(
+            ExcitationMethod::select(0.1, 5.0),
+            ExcitationMethod::EscapeProbability
+        );
+
+        assert_eq!(
+            IterationMethod::select(0.5, 0.01),
+            IterationMethod::Ordinary {
+                ng_interval: NonZeroUsize::new(4)
+            }
+        );
+        assert_eq!(
+            IterationMethod::select(100.0, 0.01),
+            IterationMethod::DiagonalAli {
+                ng_interval: NonZeroUsize::new(8)
+            }
+        );
+        assert_eq!(
+            IterationMethod::select(1000.0, 1e-3),
+            IterationMethod::DiagonalAli { ng_interval: None }
+        );
+        assert_eq!(
+            IterationMethod::select(100.0, 0.01).ng_interval(),
+            NonZeroUsize::new(8)
+        );
+    }
 
     #[test]
     fn reversed_trace_ladder_preserves_relative_accuracy() {

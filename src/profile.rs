@@ -11,6 +11,10 @@ use crate::continuum::{ContinuumSample, ContinuumSegment};
 use crate::line::{DopplerWidth, LineCoefficients};
 use crate::transfer::{constant_segment, transmitted_intensity};
 
+/// Support half-width in Doppler widths for analytic Gaussian skipping
+/// ($\exp(-64)\approx1.6\times10^{-28}$).
+const ANALYTIC_SUPPORT_WIDTHS: f64 = 8.0;
+
 /// Peak-normalized profile evaluated directly or sampled on a uniform grid.
 #[derive(Default)]
 pub enum GaussianProfile {
@@ -257,7 +261,7 @@ impl GaussianProfile {
         }
         let shift = 1.0 + projected_gas_velocity / C_CGS;
         let support_widths = match self {
-            Self::Analytic => 8.0,
+            Self::Analytic => ANALYTIC_SUPPORT_WIDTHS,
             Self::Tabulated(table) => {
                 #[allow(clippy::cast_precision_loss)]
                 let count = table.samples.len() as f64;
@@ -378,7 +382,8 @@ impl<'a> BlendedRay<'a> {
     /// Returns total emergent specific intensity at one channel velocity in
     /// $\mathrm{cm\,s^{-1}}$. Uses precomputed continuum transfer where the summed
     /// line emissivity and absorption both vanish. Skips line evaluation
-    /// outside the tabulated profile's support along the ray.
+    /// outside the profile's support along the ray ($8\,b$ for analytic
+    /// profiles, where $\exp(-64)\approx1.6\times10^{-28}$).
     #[must_use]
     pub fn trace(&self, incident: f64, channel_velocity: f64, profile: &GaussianProfile) -> f64 {
         trace_blended_ray(
@@ -433,14 +438,17 @@ fn trace_blended_ray(
     blended_ray: Option<&BlendedRay<'_>>,
 ) -> f64 {
     if let Some(ray) = blended_ray
-        && let GaussianProfile::Tabulated(table) = profile
         && let Some(([min, max], max_width)) = ray.velocity_bounds
     {
-        // Bound the normalized offset before binning to preserve the lookup's support edge.
+        // Bound the normalized offset before profile lookup to preserve the support edge.
         let distance = (min - channel_velocity)
             .max(channel_velocity - max)
             .max(0.0);
-        if table.sample(distance / max_width) == 0.0 {
+        let outside_support = match profile {
+            GaussianProfile::Analytic => distance / max_width > ANALYTIC_SUPPORT_WIDTHS,
+            GaussianProfile::Tabulated(table) => table.sample(distance / max_width) == 0.0,
+        };
+        if outside_support {
             return ray
                 .continuum
                 .iter()

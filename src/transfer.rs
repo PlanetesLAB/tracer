@@ -397,6 +397,40 @@ pub enum EmissionLimit {
     Unbounded,
 }
 
+/// Formal radiative transfer integrator selected for a ray segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormalTransferMethod {
+    /// Piecewise-constant source function ([`constant_segment`]).
+    Constant,
+    /// Linear source function in optical depth ([`two_endpoint_segment`]).
+    TwoEndpoint(EmissionLimit),
+    /// Quadratic source function in optical depth ([`three_point_segment`]).
+    ThreePoint(EmissionLimit),
+}
+
+impl FormalTransferMethod {
+    /// Recommends a formal integrator from the segment optical depth
+    /// $\tau_{\rm cell}$ and whether a downstream sample is available.
+    ///
+    /// Selects [`Self::Constant`] for $\tau_{\rm cell}\le0.1$,
+    /// [`Self::TwoEndpoint`] for $0.1<\tau_{\rm cell}\le0.5$ or when no
+    /// downstream sample is available, and [`Self::ThreePoint`] with
+    /// [`EmissionLimit::Unattenuated`] for $\tau_{\rm cell}>0.5$ when a
+    /// downstream sample is available. Callers may construct any variant
+    /// explicitly.
+    #[must_use]
+    pub fn select(cell_optical_depth: f64, has_downstream: bool) -> Self {
+        let tau = cell_optical_depth.abs();
+        if tau <= 0.1 {
+            Self::Constant
+        } else if tau > 0.5 && has_downstream {
+            Self::ThreePoint(EmissionLimit::Unattenuated)
+        } else {
+            Self::TwoEndpoint(EmissionLimit::Unbounded)
+        }
+    }
+}
+
 /// Advances intensity from the entrance to the exit of a segment using the
 /// endpoint coefficients. Units follow [`constant_segment`]. The optical
 /// depth is the trapezoidal integral of absorption. The source function
@@ -527,4 +561,29 @@ fn weighted_source(endpoint: &LineCoefficients, weight: f64) -> f64 {
         return 0.0;
     }
     (endpoint.emissivity / endpoint.absorption) * weight
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmissionLimit, FormalTransferMethod};
+
+    #[test]
+    fn formal_transfer_selector_follows_optical_depth_and_stencil() {
+        assert_eq!(
+            FormalTransferMethod::select(0.05, true),
+            FormalTransferMethod::Constant
+        );
+        assert_eq!(
+            FormalTransferMethod::select(0.3, true),
+            FormalTransferMethod::TwoEndpoint(EmissionLimit::Unbounded)
+        );
+        assert_eq!(
+            FormalTransferMethod::select(5.0, false),
+            FormalTransferMethod::TwoEndpoint(EmissionLimit::Unbounded)
+        );
+        assert_eq!(
+            FormalTransferMethod::select(5.0, true),
+            FormalTransferMethod::ThreePoint(EmissionLimit::Unattenuated)
+        );
+    }
 }
