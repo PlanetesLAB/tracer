@@ -8,7 +8,9 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 use codata::aliases::{C_CGS, H_CGS};
-use ndarray_linalg::{FactorizeInto, Solve};
+use ndarray::Axis;
+use ndarray::linalg::general_mat_mul;
+use ndarray::s;
 use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
 
@@ -272,7 +274,10 @@ fn mark_reachable(rates: &RMatrix, seed: usize, reverse: bool, visited: &mut [bo
     }
 }
 
-fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
+const GTH_BLOCK_SIZE: usize = 24;
+const GTH_DENSE_THRESHOLD: usize = 32;
+
+fn closed_class(rates: &RMatrix) -> Result<Vec<(usize, f64, f64)>> {
     let n = rates.nrows();
     let mut visited = vec![false; n];
     let mut anchor = 0;
@@ -291,47 +296,302 @@ fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
     );
     visited.fill(false);
     mark_reachable(rates, anchor, false, &mut visited);
-    let active: Vec<_> = (0..n).filter(|&i| visited[i] && i != anchor).collect();
+    let mut closed: Vec<(usize, f64, f64)> = visited
+        .iter()
+        .enumerate()
+        .filter(|&(_, &in_class)| in_class)
+        .map(|(i, _)| {
+            let row = rates.row(i);
+            let row_max = row.iter().copied().fold(0.0_f64, f64::max);
+            let scaled_sum = if row_max > 0.0 {
+                row.iter().map(|&rate| rate / row_max).sum()
+            } else {
+                0.0
+            };
+            (i, row_max, scaled_sum)
+        })
+        .collect();
+    // Place states with smaller total outgoing rates first so high-energy
+    // states with fast downward transitions are eliminated first.
+    closed.sort_by(|a, b| (a.1.ln() + a.2.ln()).total_cmp(&(b.1.ln() + b.2.ln())));
+    Ok(closed)
+}
+
+fn split_pow2(mut value: f64) -> (f64, i32) {
+    const POW2_64: f64 = f64::from_bits((1023 + 64_u64) << 52);
+    let mut subnormal_shift = 0_i32;
+    if value < f64::MIN_POSITIVE {
+        value *= POW2_64;
+        subnormal_shift = -64;
+    }
+    let bits = value.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as u16;
+    let exp = i32::from(raw_exp) - 1022 + subnormal_shift;
+    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1022_u64 << 52));
+    (mantissa, exp)
+}
+
+fn scale_pow2(mut value: f64, mut shift: i32) -> f64 {
+    if shift < -1074 {
+        return 0.0;
+    }
+    while shift < -1022 {
+        value *= 2.0_f64.powi(-512);
+        shift += 512;
+    }
+    while shift > 1023 {
+        value *= 2.0_f64.powi(512);
+        shift -= 512;
+    }
+    value * 2.0_f64.powi(shift)
+}
+
+fn eliminate_panel(matrix: &mut [f64], dim: usize, start: usize, end: usize) -> Result<usize> {
+    let mut nnz_panel = 0_usize;
+    for k in (start.max(1)..end).rev() {
+        let row_k_start = k * dim;
+        let outgoing: f64 = matrix[row_k_start..row_k_start + k].iter().sum();
+        ensure!(
+            outgoing > 0.0 && outgoing.is_finite(),
+            "unresolved equilibrium populations"
+        );
+        let (head, tail) = matrix.split_at_mut(row_k_start);
+        let row_k = &tail[..k];
+        for i in start..k {
+            let row_i = &mut head[i * dim..(i + 1) * dim];
+            let incoming = row_i[k];
+            if incoming > 0.0 {
+                let weight = incoming / outgoing;
+                ensure!(weight.is_finite(), "unresolved equilibrium populations");
+                row_i[k] = weight;
+                for (dst, &src) in row_i[..k].iter_mut().zip(row_k) {
+                    *dst += weight * src;
+                }
+            }
+        }
+        for i in 0..start {
+            let row_i = &mut head[i * dim..(i + 1) * dim];
+            let incoming = row_i[k];
+            if incoming > 0.0 {
+                let weight = incoming / outgoing;
+                ensure!(weight.is_finite(), "unresolved equilibrium populations");
+                row_i[k] = weight;
+                nnz_panel += 1;
+                for (dst, &src) in row_i[start..k].iter_mut().zip(&row_k[start..k]) {
+                    *dst += weight * src;
+                }
+            }
+        }
+    }
+    Ok(nnz_panel)
+}
+
+fn update_leading_block(
+    matrix: &mut RMatrix,
+    start: usize,
+    panel_width: usize,
+    nnz_panel: usize,
+) -> Result<()> {
+    if start >= GTH_DENSE_THRESHOLD && nnz_panel * 4 >= start * panel_width {
+        let (mut top, bottom) = matrix.view_mut().split_at(Axis(0), start);
+        let (mut leading, right) = top.view_mut().split_at(Axis(1), start);
+        let left = right.slice(s![.., ..panel_width]);
+        let bottom_panel = bottom.slice(s![..panel_width, ..start]);
+        general_mat_mul(1.0, &left, &bottom_panel, 1.0, &mut leading);
+        return Ok(());
+    }
+    let dim = matrix.ncols();
+    let slice = matrix.as_slice_mut().context("noncontiguous rate matrix")?;
+    let (top, bottom) = slice.split_at_mut(start * dim);
+    for p in 0..panel_width {
+        let col = start + p;
+        let row_p = &bottom[p * dim..p * dim + start];
+        for i in 0..start {
+            let row_i = &mut top[i * dim..(i + 1) * dim];
+            let weight = row_i[col];
+            if weight > 0.0 {
+                for (dst, &src) in row_i[..start].iter_mut().zip(row_p) {
+                    *dst += weight * src;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn back_substitute(matrix: &[f64], dim: usize) -> Result<Vec<f64>> {
+    let mut pop = vec![0.0_f64; dim];
+    pop[0] = 1.0;
+    let mut peak = 1.0_f64;
+    for k in 1..dim {
+        let mut sum = 0.0_f64;
+        for (j, &pj) in pop[..k].iter().enumerate() {
+            sum += pj * matrix[j * dim + k];
+        }
+        pop[k] = sum;
+        if sum > peak {
+            peak = sum;
+            if peak > 1e100 {
+                for value in &mut pop[..=k] {
+                    *value /= peak;
+                }
+                peak = 1.0;
+            }
+        }
+    }
+    ensure!(
+        pop.iter().all(|&value| value.is_finite() && value >= 0.0) && peak > 0.0,
+        "unresolved equilibrium populations"
+    );
+    let mut total = 0.0_f64;
+    for value in &mut pop {
+        *value /= peak;
+        total += *value;
+    }
+    ensure!(
+        total.is_finite() && total > 0.0,
+        "unresolved equilibrium populations"
+    );
+    for value in &mut pop {
+        *value /= total;
+    }
+    Ok(pop)
+}
+
+// Subtraction-free Grassmann-Taksar-Heyman elimination on the embedded jump
+// chain of the closed class preserves entrywise relative accuracy, avoids
+// intermediate overflow at extreme rate scales, and guarantees nonnegativity.
+fn stationary_populations(rates: &RMatrix) -> Result<RVector> {
+    let n = rates.nrows();
+    let closed = closed_class(rates)?;
+    let dim = closed.len();
     let mut population = RVector::zeros(n);
-    population[anchor] = 1.0;
-    if active.is_empty() {
+    if dim == 1 {
+        population[closed[0].0] = 1.0;
         return Ok(population);
     }
 
-    // Solve inflow = outflow relative to the anchor population. Transient
-    // levels have exactly zero population and never enter the factorization.
-    let m = active.len();
-    let mut balance = RMatrix::zeros((m, m));
-    let mut inflow = RVector::zeros(m);
-    for (row, &i) in active.iter().enumerate() {
-        let outgoing = rates.row(i);
-        let from_anchor = rates[[anchor, i]];
-        let largest_outgoing = outgoing.iter().copied().fold(from_anchor, f64::max);
-        let scale = active
-            .iter()
-            .fold(largest_outgoing, |largest, &j| largest.max(rates[[j, i]]));
-        let loss = outgoing.iter().map(|rate| rate / scale).sum();
-        for (col, &j) in active.iter().enumerate() {
-            balance[(row, col)] = if i == j { loss } else { -rates[[j, i]] / scale };
+    let mut jump = RMatrix::zeros((dim, dim));
+    {
+        let slice = jump.as_slice_mut().context("noncontiguous rate matrix")?;
+        for (row, &(i, row_max, scaled_sum)) in closed.iter().enumerate() {
+            ensure!(
+                row_max > 0.0 && scaled_sum > 0.0 && scaled_sum.is_finite(),
+                "unresolved equilibrium populations"
+            );
+            let dst = &mut slice[row * dim..(row + 1) * dim];
+            for (col, &(j, _, _)) in closed.iter().enumerate() {
+                dst[col] = (rates[[i, j]] / row_max) / scaled_sum;
+            }
         }
-        inflow[row] = from_anchor / scale;
     }
-    let relative = balance
-        .factorize_into()
-        .context("level balance factorization failed")?
-        .solve_into(inflow)
-        .context("level balance solve failed")?;
+
+    let mut end = dim;
+    while end > 1 {
+        let mut start = end.saturating_sub(GTH_BLOCK_SIZE);
+        if start < GTH_DENSE_THRESHOLD {
+            start = 0;
+        }
+        let nnz_panel = {
+            let slice = jump.as_slice_mut().context("noncontiguous rate matrix")?;
+            eliminate_panel(slice, dim, start, end)?
+        };
+        if start > 0 && nnz_panel > 0 {
+            update_leading_block(&mut jump, start, end - start, nnz_panel)?;
+        }
+        end = start;
+    }
+
+    let slice = jump.as_slice().context("noncontiguous rate matrix")?;
+    let jump_pop = back_substitute(slice, dim)?;
+
+    // Convert embedded jump-chain weights back to continuous-time populations
+    // via pi_i proportional to jump_pop_i / (row_max_i * scaled_sum_i).
+    let mut ratios = Vec::with_capacity(dim);
+    let mut max_exp = i32::MIN;
+    for (&weight, &(_, row_max, scaled_sum)) in jump_pop.iter().zip(&closed) {
+        let scaled_weight = weight / scaled_sum;
+        if scaled_weight == 0.0 {
+            ratios.push((0.0, 0));
+            continue;
+        }
+        let (wm, we) = split_pow2(scaled_weight);
+        let (mm, me) = split_pow2(row_max);
+        let ratio = wm / mm;
+        let exp = we - me;
+        max_exp = max_exp.max(exp);
+        ratios.push((ratio, exp));
+    }
+    ensure!(max_exp > i32::MIN, "unresolved equilibrium populations");
+
+    let mut total = 0.0_f64;
+    let mut unnormalized = Vec::with_capacity(dim);
+    for &(mantissa, exp) in &ratios {
+        let value = if mantissa == 0.0 {
+            0.0
+        } else {
+            scale_pow2(mantissa, exp - max_exp)
+        };
+        total += value;
+        unnormalized.push(value);
+    }
     ensure!(
-        relative
-            .iter()
-            .all(|&value| value.is_finite() && value >= 0.0),
+        total.is_finite() && total > 0.0,
         "unresolved equilibrium populations"
     );
-    for (&i, &value) in active.iter().zip(relative.iter()) {
-        population[i] = value;
+    for (&(i, _, _), &value) in closed.iter().zip(&unnormalized) {
+        population[i] = value / total;
     }
-    let peak = relative.iter().copied().fold(1.0, f64::max);
-    population /= peak;
-    let total = population.sum();
-    Ok(population / total)
+    Ok(population)
+}
+
+#[cfg(test)]
+mod tests {
+    use planetes_ext::types::RMatrix;
+
+    use super::stationary_populations;
+
+    #[test]
+    fn reversed_trace_ladder_preserves_relative_accuracy() {
+        let n = 80;
+        let temperature = 15.0_f64;
+        let mut rates = RMatrix::zeros((n, n));
+        // Store levels in reverse energy order so index 0 is the highest-energy state.
+        let energy = |idx: usize| 50.0 * f64::from(u32::try_from(n - 1 - idx).unwrap());
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let de = energy(i) - energy(j);
+                let down = 1e-3 / f64::from(u32::try_from(j - i).unwrap()).powi(2);
+                rates[[i, j]] = down;
+                rates[[j, i]] = down * (-de / temperature).exp();
+            }
+        }
+        let solved = stationary_populations(&rates).unwrap();
+        let mut exact: Vec<f64> = (0..n).map(|i| (-energy(i) / temperature).exp()).collect();
+        let total: f64 = exact.iter().sum();
+        for value in &mut exact {
+            *value /= total;
+        }
+        for (got, expected) in solved.iter().zip(&exact) {
+            assert!(*got >= 0.0);
+            if *expected > 1e-290 {
+                assert!((got - expected).abs() <= 1e-12 * expected);
+            }
+        }
+    }
+
+    #[test]
+    fn transient_level_gets_zero_and_disconnected_errors() {
+        let mut rates = RMatrix::zeros((3, 3));
+        rates[[0, 1]] = 2.0;
+        rates[[1, 2]] = 1.0;
+        rates[[2, 1]] = 3.0;
+        let solved = stationary_populations(&rates).unwrap();
+        assert_eq!(solved[0], 0.0);
+        assert!((solved[1] - 0.75).abs() < 1e-15);
+        assert!((solved[2] - 0.25).abs() < 1e-15);
+
+        let disconnected = RMatrix::zeros((2, 2));
+        assert!(stationary_populations(&disconnected).is_err());
+    }
 }
