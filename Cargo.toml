@@ -1,7 +1,8 @@
 [package]
 name = "tracer"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+documentation = "https://docs.planeteslab.org/tracer/"
 
 [dependencies]
 codata = "0.2.2"

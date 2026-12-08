@@ -1,6 +1,5 @@
 # tracer
 
-Rust library for molecular excitation and radiative transfer.
+Rust library for molecular and atomic excitation and line radiative transfer.
 
-> [!WARNING]
-> Under development &mdash; not yet ready for production.
+- [API documentation](https://docs.planeteslab.org/tracer/)
