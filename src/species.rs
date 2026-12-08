@@ -10,7 +10,9 @@ use thiserror::Error;
 
 use crate::excitation::{EscapeGeometry, ExcitationError};
 use crate::excitation::{EscapeProbabilitySolution, RadiativeCoupling};
-use crate::excitation::{escape_probability_equilibrium, lte_populations, statistical_equilibrium};
+use crate::excitation::{
+    escape_probability_equilibrium, lte_populations, net_radiative_cooling, statistical_equilibrium,
+};
 use crate::line::{DopplerWidth, LineCoefficients};
 use crate::observable::LineObservables;
 use crate::observable::slab_line_observables;
@@ -446,6 +448,27 @@ impl Species {
             width,
             geometry,
         )
+    }
+
+    /// Net radiative cooling rate per molecule in $\mathrm{erg\,s^{-1}}$ for
+    /// normalized `populations` in a background radiation field
+    /// `background_intensity(frequency_hz)` ($\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$).
+    ///
+    /// Supply `trapping = Some((optical_depths, geometry))` for escape-probability
+    /// equilibrium, or `None` for optically thin or converged nonlocal radiation
+    /// fields. Positive values indicate net radiative cooling of the gas;
+    /// negative values indicate net radiative heating.
+    ///
+    /// # Errors
+    /// Propagates [`ExcitationError`] from [`net_radiative_cooling`].
+    pub fn net_radiative_cooling(
+        &self,
+        populations: &[f64],
+        background_intensity: impl FnMut(f64) -> f64,
+        trapping: Option<(&[f64], EscapeGeometry)>,
+    ) -> Result<f64, ExcitationError> {
+        let couplings = self.radiative_couplings(background_intensity);
+        net_radiative_cooling(&self.levels, &couplings, populations, trapping)
     }
 
     /// Evaluates line-center emission and net absorption coefficients for one

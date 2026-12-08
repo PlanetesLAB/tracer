@@ -514,3 +514,39 @@ fn typed_error_enums_report_structured_failures() {
         Err(ObservableError::TooFewPassbandPoints(1))
     ));
 }
+
+#[test]
+fn species_net_radiative_cooling_and_signed_channel_map() {
+    let lamda = LamdaData::from_reader(Cursor::new(SYNTHETIC_LAMDA)).unwrap();
+    let species = Species::from_lamda(&lamda, FrequencyConvention::EnergyGap).unwrap();
+    let h2 = h2_spin_densities(1e4, 50.0);
+    let collisions = species.collision_rate_matrix(50.0, &[("p-H2", h2.para), ("o-H2", h2.ortho)]);
+    let width = DopplerWidth::from_b(3.0e4).unwrap();
+    let cmb = Blackbody::new(2.725);
+    let eq = species
+        .escape_probability_equilibrium(
+            &collisions,
+            |nu| cmb.b_nu(nu),
+            1e16,
+            width,
+            EscapeGeometry::PlaneParallelSlab,
+        )
+        .unwrap();
+
+    let cooling = species
+        .net_radiative_cooling(
+            eq.populations.as_slice().unwrap(),
+            |nu| cmb.b_nu(nu),
+            Some((
+                eq.optical_depths.as_slice().unwrap(),
+                EscapeGeometry::PlaneParallelSlab,
+            )),
+        )
+        .unwrap();
+    assert!(cooling > 0.0);
+
+    let mut map = ChannelMap::new([2, 1], 1e26).unwrap();
+    map.add_ray([0, 0], -5e-16, 1e26).unwrap();
+    map.add_ray([1, 0], 2e-16, 1e26).unwrap();
+    assert!(map.flux_density(1e20) < 0.0);
+}

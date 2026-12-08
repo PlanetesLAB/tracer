@@ -5,9 +5,11 @@ use std::error::Error;
 use std::f64::consts::PI;
 use std::num::NonZeroUsize;
 
+use codata::aliases::{C_CGS, H_CGS};
 use ndarray::Axis;
 use ndarray::linalg::general_mat_mul;
 use ndarray::s;
+use planetes_ext::arrays::CompensatedSum;
 use planetes_ext::special::ng_coefficients;
 use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
@@ -32,6 +34,12 @@ pub enum ExcitationError {
         lower: usize,
         levels: usize,
     },
+
+    #[error("expected {expected} level populations, got {actual}")]
+    PopulationCountMismatch { expected: usize, actual: usize },
+
+    #[error("expected {expected} line optical depths, got {actual}")]
+    OpticalDepthCountMismatch { expected: usize, actual: usize },
 
     #[error("total transition rate matrix contains a negative or non-finite entry")]
     InvalidTransitionRate,
@@ -418,6 +426,83 @@ pub fn escape_probability_equilibrium(
         }
     }
     Err(ExcitationError::DidNotConverge { iterations: 9999 })
+}
+
+/// Net radiative cooling rate per molecule in $\mathrm{erg\,s^{-1}}$ for
+/// normalized `populations` and radiative transitions `lines`.
+///
+/// Sums $\Delta E_{ul} A_{ul} \beta(\tau_{ul}) [x_u - \bar{n}_{ul}((g_u/g_l) x_l - x_u)]$
+/// using each transition's level-energy gap
+/// $\Delta E_{ul} = h c (\tilde{\nu}_u - \tilde{\nu}_l)$. Supply
+/// `trapping = Some((optical_depths, geometry))` for escape-probability
+/// equilibrium, or `None` for optically thin or converged nonlocal radiation
+/// fields ($\beta = 1$). Positive values indicate net radiative cooling of the
+/// gas; negative values indicate net radiative heating by the background field.
+/// Multiply by the local species number density ($\mathrm{cm^{-3}}$) to obtain
+/// the volumetric cooling rate ($\mathrm{erg\,s^{-1}\,cm^{-3}}$).
+///
+/// # Errors
+/// Returns [`ExcitationError`] if `populations` or `optical_depths` have the
+/// wrong length, if a transition index is out of range, or if an escape factor
+/// is nonpositive or non-finite.
+pub fn net_radiative_cooling(
+    levels: &[Level],
+    lines: &[RadiativeCoupling],
+    populations: &[f64],
+    trapping: Option<(&[f64], EscapeGeometry)>,
+) -> Result<f64, ExcitationError> {
+    if populations.len() != levels.len() {
+        return Err(ExcitationError::PopulationCountMismatch {
+            expected: levels.len(),
+            actual: populations.len(),
+        });
+    }
+    if let Some((optical_depths, _)) = trapping
+        && optical_depths.len() != lines.len()
+    {
+        return Err(ExcitationError::OpticalDepthCountMismatch {
+            expected: lines.len(),
+            actual: optical_depths.len(),
+        });
+    }
+
+    let mut cooling = CompensatedSum::default();
+    for (index, line) in lines.iter().enumerate() {
+        if line.upper >= levels.len() || line.lower >= levels.len() {
+            return Err(ExcitationError::TransitionOutOfRange {
+                upper: line.upper,
+                lower: line.lower,
+                levels: levels.len(),
+            });
+        }
+        let escape = match trapping {
+            Some((optical_depths, geometry)) => {
+                let tau = optical_depths[index];
+                let beta = geometry.probability(tau);
+                if !beta.is_finite() || beta <= 0.0 {
+                    return Err(ExcitationError::InvalidEscapeProbability {
+                        upper: line.upper,
+                        lower: line.lower,
+                        optical_depth: tau,
+                    });
+                }
+                beta
+            }
+            None => 1.0,
+        };
+        let upper = &levels[line.upper];
+        let lower = &levels[line.lower];
+        let energy_erg = H_CGS
+            * C_CGS
+            * (upper.energy.as_wavenumber_cm_inv() - lower.energy.as_wavenumber_cm_inv());
+        let x_u = populations[line.upper];
+        let x_l = populations[line.lower];
+        let net_rate = line.einstein_a
+            * escape
+            * (x_u - line.photon_occupation * ((upper.weight / lower.weight) * x_l - x_u));
+        cooling.add(energy_erg * net_rate);
+    }
+    Ok(cooling.total())
 }
 
 fn update_optical_depths(
@@ -997,11 +1082,19 @@ fn stationary_populations_with(
 mod tests {
     use std::num::NonZeroUsize;
 
+    use codata::aliases::{C_CGS, H_CGS};
+    use planetes_ext::physics::Blackbody;
+    use planetes_ext::physics::photon_occupation;
     use planetes_ext::types::{RMatrix, RVector};
+    use spectre::database::{Energy, Level};
 
-    use super::EquilibriumWorkspace;
-    use super::stationary_populations_with;
-    use super::{ExcitationMethod, IterationMethod};
+    use super::{EquilibriumWorkspace, RadiativeCoupling};
+    use super::{EscapeGeometry, ExcitationMethod, IterationMethod};
+    use super::{
+        escape_probability_equilibrium, net_radiative_cooling, stationary_populations_with,
+        statistical_equilibrium,
+    };
+    use crate::line::DopplerWidth;
 
     fn solve_rates(rates: &RMatrix) -> Result<RVector, super::ExcitationError> {
         let n = rates.nrows();
@@ -1091,5 +1184,80 @@ mod tests {
 
         let disconnected = RMatrix::zeros((2, 2));
         assert!(solve_rates(&disconnected).is_err());
+    }
+
+    #[test]
+    fn net_radiative_cooling_matches_collisional_balance_and_sign() {
+        let levels = [
+            Level {
+                energy: Energy::from_wavenumber_cm_inv(0.0),
+                weight: 1.0,
+            },
+            Level {
+                energy: Energy::from_wavenumber_cm_inv(3.34),
+                weight: 2.0,
+            },
+        ];
+        let freq_hz = C_CGS * 3.34;
+        let energy_erg = H_CGS * freq_hz;
+        let rad_field = Blackbody::new(25.0);
+        let lines = [RadiativeCoupling {
+            upper: 1,
+            lower: 0,
+            einstein_a: 2e-5,
+            photon_occupation: photon_occupation(freq_hz, rad_field.b_nu(freq_hz)),
+        }];
+        let width = DopplerWidth::from_b(2e4).unwrap();
+
+        for (t_gas, expected_sign) in [(10.0, -1.0), (25.0, 0.0), (100.0, 1.0)] {
+            let mut collisions = RMatrix::zeros((2, 2));
+            let c_ul = 3e-6;
+            let c_lu = c_ul * 2.0 * (-3.34 * codata::SECOND_RADIATION_CONSTANT_CGS / t_gas).exp();
+            collisions[[1, 0]] = c_ul;
+            collisions[[0, 1]] = c_lu;
+
+            // Optically thin check
+            let thin = statistical_equilibrium(&levels, &collisions, &lines).unwrap();
+            let rad_cool =
+                net_radiative_cooling(&levels, &lines, thin.as_slice().unwrap(), None).unwrap();
+            let coll_cool = energy_erg * (thin[0] * c_lu - thin[1] * c_ul);
+            let thin_gross = energy_erg * (thin[0] * c_lu + thin[1] * c_ul);
+            assert!((rad_cool - coll_cool).abs() <= 1e-12 * thin_gross);
+            if expected_sign == 0.0 {
+                assert!(rad_cool.abs() <= 1e-8 * energy_erg * 2e-5);
+            } else {
+                assert!(rad_cool * expected_sign > 0.0);
+            }
+
+            // Trapped slab check
+            let sol = escape_probability_equilibrium(
+                &levels,
+                &collisions,
+                &lines,
+                1e15,
+                width,
+                EscapeGeometry::PlaneParallelSlab,
+            )
+            .unwrap();
+            let trapped_rad = net_radiative_cooling(
+                &levels,
+                &lines,
+                sol.populations.as_slice().unwrap(),
+                Some((
+                    sol.optical_depths.as_slice().unwrap(),
+                    EscapeGeometry::PlaneParallelSlab,
+                )),
+            )
+            .unwrap();
+            let collisional_rate =
+                energy_erg * (sol.populations[0] * c_lu - sol.populations[1] * c_ul);
+            let gross_rate = energy_erg * (sol.populations[0] * c_lu + sol.populations[1] * c_ul);
+            assert!((trapped_rad - collisional_rate).abs() <= 1e-6 * gross_rate);
+            if expected_sign == 0.0 {
+                assert!(trapped_rad.abs() <= 1e-8 * energy_erg * 2e-5);
+            } else {
+                assert!(trapped_rad * expected_sign > 0.0);
+            }
+        }
     }
 }
