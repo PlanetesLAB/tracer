@@ -1,115 +1,60 @@
-//! Dust continuum and incident radiation at line wavelengths and frequencies.
+//! Interstellar radiation fields and dust continuum transfer.
 
-use anyhow::Result;
-use anyhow::ensure;
+use std::fmt;
+
 use codata::aliases::C_CGS;
 use planetes_ext::interp::CubicSpline;
-use planetes_ext::interp::linear;
+use planetes_ext::interp::SplineError;
 use planetes_ext::physics::Blackbody;
+use thiserror::Error;
 
 use crate::transfer::transmitted_intensity;
 
-/// Interpolates an incident stellar spectrum as a power law in wavelength.
-/// Supply two ordered $(\lambda,F_\nu)$ samples in consistent units.
-/// Returns the supplied value at either endpoint. A zero at either endpoint
-/// gives zero throughout the open interval.
-///
-/// Choose endpoints that bracket the target wavelength.
-#[must_use]
-pub fn interpolate_stellar_spectrum(endpoints: [(f64, f64); 2], wavelength: f64) -> f64 {
-    let [(lower, left), (upper, right)] = endpoints;
-    if wavelength <= lower {
-        return left;
-    }
-    if wavelength >= upper {
-        return right;
-    }
-    if left == 0.0 || right == 0.0 {
-        return 0.0;
-    }
-    // Near the lower endpoint, subtract wavelengths before taking the logarithm.
-    let log_ratio = |w: f64| {
-        if w * 0.5 <= lower {
-            ((w - lower) / lower).ln_1p()
-        } else {
-            w.ln() - lower.ln()
-        }
-    };
-    linear(
-        log_ratio(wavelength),
-        &[0.0, log_ratio(upper)],
-        &[left.ln(), right.ln()],
-    )
-    .exp()
+/// Errors returned when preparing radiation fields.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum RadiationError {
+    #[error("expected positive finite radiation frequencies and intensities")]
+    InvalidSample,
+
+    #[error(transparent)]
+    Spline(#[from] SplineError),
 }
 
-/// Resamples a boundary spectrum linearly in frequency.
-/// Both frequency arrays are in Hz. Values are returned in channel order and
-/// retain the input spectral units. Tabulated nodes are preserved exactly,
-/// and channels strictly outside the table receive zero.
-///
-/// # Errors
-///
-/// Requires one spectral value per grid point. Supply the table on a strictly
-/// increasing frequency grid.
-pub fn interpolate_boundary_spectrum(
-    frequencies_hz: &[f64],
-    spectrum: &[f64],
-    channel_frequencies_hz: &[f64],
-) -> Result<Vec<f64>> {
-    ensure!(
-        frequencies_hz.len() == spectrum.len(),
-        "boundary frequencies and values differ in count"
-    );
-    Ok(channel_frequencies_hz
-        .iter()
-        .map(
-            |frequency| match frequencies_hz.binary_search_by(|f| f.total_cmp(frequency)) {
-                Ok(index) => spectrum[index],
-                Err(upper) if upper > 0 && upper < spectrum.len() => {
-                    let lower = upper - 1;
-                    let span = frequencies_hz[upper] - frequencies_hz[lower];
-                    let from_lower = frequency - frequencies_hz[lower];
-                    let from_upper = frequencies_hz[upper] - frequency;
-                    if from_lower <= from_upper {
-                        (from_lower / span)
-                            .mul_add(spectrum[upper] - spectrum[lower], spectrum[lower])
-                    } else {
-                        (from_upper / span)
-                            .mul_add(spectrum[lower] - spectrum[upper], spectrum[upper])
-                    }
-                }
-                Err(_) => 0.0,
-            },
-        )
-        .collect())
-}
-
-/// A tabulated background interpolated by a natural cubic spline in
+/// A tabulated radiation field interpolated by a natural cubic spline in
 /// $\ln\nu$ and $\ln J_\nu$.
-pub struct TabulatedBackground {
+pub struct TabulatedRadiationField {
     frequencies_hz: Vec<f64>,
     intensities: Vec<f64>,
     spline: CubicSpline,
 }
 
-impl TabulatedBackground {
-    /// Prepares a background from frequencies in Hz and mean specific
-    /// intensities in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
+impl fmt::Debug for TabulatedRadiationField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TabulatedRadiationField")
+            .field("frequencies_hz", &self.frequencies_hz)
+            .field("intensities", &self.intensities)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TabulatedRadiationField {
+    /// Prepares a radiation field from frequencies in $\mathrm{Hz}$ and mean
+    /// specific intensities in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
     /// Apply any dilution before supplying the intensities.
     ///
     /// # Errors
-    ///
-    /// The log spline needs at least two distinct, increasing frequency nodes and
-    /// one intensity above zero per node.
-    pub fn new(frequencies_hz: &[f64], intensities: &[f64]) -> Result<Self> {
-        ensure!(
-            frequencies_hz
-                .iter()
-                .chain(intensities)
-                .all(|&x| x.is_finite() && x > 0.0),
-            "expected positive finite background frequencies and intensities"
-        );
+    /// Returns [`RadiationError`] if any sample is nonpositive or non-finite, or
+    /// if the spline cannot be constructed (fewer than two strictly ascending
+    /// frequency nodes or mismatched lengths).
+    pub fn new(frequencies_hz: &[f64], intensities: &[f64]) -> Result<Self, RadiationError> {
+        if !frequencies_hz
+            .iter()
+            .chain(intensities)
+            .all(|&x| x.is_finite() && x > 0.0)
+        {
+            return Err(RadiationError::InvalidSample);
+        }
         let log_frequencies: Vec<_> = frequencies_hz.iter().map(|f| f.ln()).collect();
         let log_intensities: Vec<_> = intensities.iter().map(|j| j.ln()).collect();
         let spline = CubicSpline::new(&log_frequencies, &log_intensities)?;
@@ -120,8 +65,8 @@ impl TabulatedBackground {
         })
     }
 
-    /// Evaluates the tabulated contribution at a frequency in Hz. Preserves
-    /// the supplied values at the nodes and returns zero outside the table.
+    /// Evaluates the tabulated mean specific intensity at `frequency_hz` ($\mathrm{Hz}$).
+    /// Preserves supplied values at the nodes and returns zero outside the table.
     #[must_use]
     pub fn mean_intensity(&self, frequency_hz: f64) -> f64 {
         match self
@@ -137,14 +82,16 @@ impl TabulatedBackground {
     }
 }
 
-/// Mean specific intensity of the composite Galactic background near the Sun.
-/// Supply frequency in Hz. The result is in
-/// $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
-/// The piecewise fit includes the microwave background at low frequencies
-/// and returns zero above $109678.76\,\mathrm{cm^{-1}}$ in wavenumber.
+/// Mean specific intensity of the composite Galactic interstellar radiation
+/// field (ISRF) near the Sun.
+///
+/// Supply frequency in $\mathrm{Hz}$. The result is in
+/// $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$. The piecewise fit
+/// includes the cosmic microwave background at low frequencies and returns zero
+/// above $109678.76\,\mathrm{cm^{-1}}$ in wavenumber.
 /// See [van der Tak et al. (2007), Section 3.2](https://scixplorer.org/abs/2007A%26A...468..627V).
 #[must_use]
-pub fn galactic_background(frequency_hz: f64) -> f64 {
+pub fn galactic_isrf(frequency_hz: f64) -> f64 {
     let wavenumber = frequency_hz / C_CGS;
     let wavelength_angstrom = || 1e8 / wavenumber;
     // The microwave intensity rounds to zero at subnormal frequencies.
@@ -195,22 +142,21 @@ pub fn galactic_background(frequency_hz: f64) -> f64 {
     }
 }
 
-/// Local dust extinction and total continuum source function.
-#[derive(Clone, Copy, Debug)]
-pub struct ContinuumSample {
+/// Local dust extinction coefficient and total continuum source function.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContinuumCoefficients {
     /// Extinction coefficient $\alpha_\nu$ in $\mathrm{cm^{-1}}$.
     pub extinction: f64,
     /// Source function $S_\nu$ in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
     pub source_function: f64,
 }
 
-impl ContinuumSample {
+impl ContinuumCoefficients {
     /// Linearly interpolates $\alpha_\nu$ and $S_\nu$ in wavelength.
-    /// Supply both endpoint samples in increasing wavelength order and use
-    /// the same wavelength unit throughout. The local continuum emissivity
-    /// is the product $j_\nu=\alpha_\nu S_\nu$ of the interpolated values.
     ///
-    /// Choose endpoints that bracket the target wavelength.
+    /// Supply both endpoint samples in increasing wavelength order using a
+    /// consistent wavelength unit. The local continuum emissivity is the
+    /// product $j_\nu=\alpha_\nu S_\nu$ of the interpolated values.
     #[must_use]
     pub fn interpolate(endpoints: [(f64, Self); 2], wavelength: f64) -> Self {
         let [(lower, left), (upper, right)] = endpoints;
@@ -227,7 +173,7 @@ impl ContinuumSample {
 }
 
 /// Precomputed dust transmission and emission for a uniform segment at one wavelength.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContinuumSegment {
     optical_depth: f64,
     transmission: f64,
@@ -237,7 +183,7 @@ pub struct ContinuumSegment {
 impl ContinuumSegment {
     /// Precomputes the formal solution using path length in $\mathrm{cm}$.
     #[must_use]
-    pub fn new(sample: ContinuumSample, length_cm: f64) -> Self {
+    pub fn new(sample: ContinuumCoefficients, length_cm: f64) -> Self {
         let optical_depth = sample.extinction * length_cm;
         let emitted =
             if sample.source_function == 0.0 || sample.extinction == 0.0 || length_cm == 0.0 {
@@ -256,7 +202,7 @@ impl ContinuumSegment {
     }
 
     /// Applies $I_{\mathrm{out}}=I_{\mathrm{in}}\exp(-\tau)+I_{\mathrm{emit}}$.
-    /// The incident and returned specific intensities use the source function's units.
+    /// Incident and returned specific intensities share the source function's units.
     #[must_use]
     pub fn advance(self, incident: f64) -> f64 {
         if self.optical_depth <= 700.0 {

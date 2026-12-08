@@ -1,15 +1,14 @@
+#![doc(
+    html_root_url = "https://docs.planeteslab.org/tracer/",
+    html_logo_url = "https://raw.githubusercontent.com/PlanetesLAB/release-workflows/refs/heads/main/rustdoc-logo.jpg"
+)]
 #![allow(clippy::doc_markdown)]
 
-//! Molecular excitation and radiative transfer.
+//! Molecular and atomic excitation and line radiative transfer.
 
-pub mod collision;
-pub mod continuum;
-pub mod equilibrium;
-pub mod escape;
-pub mod iteration;
+pub mod excitation;
 pub mod line;
 pub mod observable;
-pub mod profile;
-pub mod subdivision;
+pub mod radiation;
+pub mod species;
 pub mod transfer;
-pub mod trapping;

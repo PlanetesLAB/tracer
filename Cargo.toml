@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.105"
 codata = "0.2.2"
 ndarray = "0.17.2"
-planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.13.0" }
-spectre = { git = "https://github.com/PlanetesLAB/spectre.git", tag = "v0.7.0" }
+planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.14.0", features = ["ndarray"] }
+spectre = { git = "https://github.com/PlanetesLAB/spectre.git", tag = "v1.0.0" }
+thiserror = "2.0.21"
 
 [profile.release]
 lto = true        # Link-time optimization
