@@ -8,6 +8,9 @@ use std::ops::Range;
 
 use codata::aliases::{C_CGS, H_CGS};
 use planetes_ext::physics::doppler_b;
+use spectre::database::PartitionError;
+use spectre::database::PartitionFunction;
+use spectre::database::hitran;
 use thiserror::Error;
 
 use crate::radiation::{ContinuumCoefficients, ContinuumSegment};
@@ -38,6 +41,9 @@ pub enum LineError {
 
     #[error("invalid velocity span or unsupported subdivision count")]
     InvalidSubdivision,
+
+    #[error(transparent)]
+    Partition(#[from] PartitionError),
 
     #[error(transparent)]
     Allocation(#[from] TryReserveError),
@@ -139,6 +145,43 @@ impl LineCoefficients {
             absorption: absorption_cross_section(wavelength, einstein_a, width)
                 * (weight_ratio * lower_density - upper_density),
         }
+    }
+
+    /// Evaluates LTE Gaussian line-center coefficients directly from a HITRAN
+    /// transition and tabulated partition function $Q(T)$.
+    ///
+    /// Supply `temperature_k` in $\mathrm{K}$ and total isotopologue number
+    /// density `number_density` in $\mathrm{cm^{-3}}$.
+    ///
+    /// # Errors
+    /// Propagates [`PartitionError`] when `temperature_k` lies outside the
+    /// tabulated partition-function domain.
+    pub fn from_hitran_lte(
+        transition: &hitran::Transition,
+        temperature_k: f64,
+        partition: &PartitionFunction,
+        number_density: f64,
+        width: DopplerWidth,
+    ) -> Result<Self, LineError> {
+        let q = partition.eval(temperature_k)?;
+        let c2 = codata::SECOND_RADIATION_CONSTANT_CGS;
+        let e_low = transition.lower_energy.as_wavenumber_cm_inv();
+        let nu_cm_inv = transition.wavenumber_cm_inv;
+        let e_up = e_low + nu_cm_inv;
+        let upper_density =
+            number_density * (transition.upper_weight / q) * (-c2 * e_up / temperature_k).exp();
+        let weighted_lower =
+            number_density * (transition.upper_weight / q) * (-c2 * e_low / temperature_k).exp();
+        let wavelength = nu_cm_inv.recip();
+        let emission_per_particle =
+            H_CGS * C_CGS * transition.einstein_a / (4.0 * PI * PI.sqrt() * width.b());
+        let stimulated_factor = -(-c2 * nu_cm_inv / temperature_k).exp_m1();
+        Ok(Self {
+            emissivity: emission_per_particle * upper_density,
+            absorption: absorption_cross_section(wavelength, transition.einstein_a, width)
+                * weighted_lower
+                * stimulated_factor,
+        })
     }
 }
 
@@ -749,6 +792,9 @@ pub fn resonance_subdivision(
 #[cfg(test)]
 mod tests {
     use codata::aliases::C_CGS;
+    use planetes_ext::physics::Blackbody;
+    use spectre::database::hitran::Transition as HitranTransition;
+    use spectre::database::{Energy, PartitionFunction};
 
     use super::{DopplerProfile, SubdivisionMethod};
     use super::{DopplerWidth, FrequencyLineComponent, LineCoefficients};
@@ -826,6 +872,62 @@ mod tests {
         assert!((out[0].absorption - expected_mid.absorption).abs() < 1e-15);
         assert!((out[1].emissivity - 3.0).abs() < 1e-15);
         assert_eq!(out[2].absorption, 0.0);
+    }
+
+    #[test]
+    fn hitran_lte_obeys_kirchhoff_law_and_matches_from_populations() {
+        let transition = HitranTransition {
+            molecule_id: 2,
+            isotopologue_id: 1,
+            wavenumber_cm_inv: 667.38,
+            line_strength: 0.0,
+            einstein_a: 1.35,
+            gamma_air: 0.0,
+            gamma_self: 0.0,
+            lower_energy: Energy::from_wavenumber_cm_inv(120.5),
+            n_air: 0.0,
+            delta_air: 0.0,
+            global_upper: String::new(),
+            global_lower: String::new(),
+            local_upper: String::new(),
+            local_lower: String::new(),
+            uncertainty_indices: String::new(),
+            reference_indices: String::new(),
+            line_mixing_flag: ' ',
+            upper_weight: 11.0,
+            lower_weight: 9.0,
+        };
+        let partition = PartitionFunction::new(vec![(100.0, 80.0), (500.0, 500.0)]).unwrap();
+        let temperature = 300.0;
+        let density = 1e10;
+        let width = DopplerWidth::from_b(1.5e5).unwrap();
+        let coeff =
+            LineCoefficients::from_hitran_lte(&transition, temperature, &partition, density, width)
+                .unwrap();
+
+        let nu = C_CGS * transition.wavenumber_cm_inv;
+        let planck = Blackbody::new(temperature).b_nu(nu);
+        let source_fn = coeff.emissivity / coeff.absorption;
+        // `codata::SECOND_RADIATION_CONSTANT_CGS` is tabulated to 10 digits, so
+        // Kirchhoff's law against `Blackbody::b_nu` (h*c/k) holds to ~1e-9.
+        assert!((source_fn - planck).abs() <= 1e-8 * planck);
+
+        let q = partition.eval(temperature).unwrap();
+        let c2 = codata::SECOND_RADIATION_CONSTANT_CGS;
+        let e_low = transition.lower_energy.as_wavenumber_cm_inv();
+        let e_up = e_low + transition.wavenumber_cm_inv;
+        let n_u = density * (transition.upper_weight / q) * (-c2 * e_up / temperature).exp();
+        let n_l = density * (transition.lower_weight / q) * (-c2 * e_low / temperature).exp();
+        let direct = LineCoefficients::from_populations(
+            nu,
+            transition.einstein_a,
+            transition.upper_weight / transition.lower_weight,
+            n_u,
+            n_l,
+            width,
+        );
+        assert!((coeff.emissivity - direct.emissivity).abs() <= 1e-14 * direct.emissivity);
+        assert!((coeff.absorption - direct.absorption).abs() <= 1e-14 * direct.absorption);
     }
 
     #[test]
