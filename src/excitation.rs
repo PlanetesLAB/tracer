@@ -273,6 +273,180 @@ impl IterationMethod {
     }
 }
 
+/// Reusable scratch storage for repeated local escape-probability equilibrium solves.
+#[derive(Clone, Debug, Default)]
+pub struct EscapeProbabilityWorkspace {
+    eq: EquilibriumWorkspace,
+    scales: Vec<(f64, f64, f64)>,
+    optical_depths: RVector,
+    effective: Vec<RadiativeCoupling>,
+    candidate: RVector,
+}
+
+impl EscapeProbabilityWorkspace {
+    /// Allocates buffers sized for `levels` energy levels and `transitions` radiative lines.
+    #[must_use]
+    pub fn new(levels: usize, transitions: usize) -> Self {
+        Self {
+            eq: EquilibriumWorkspace::new(levels),
+            scales: Vec::with_capacity(transitions),
+            optical_depths: RVector::zeros(transitions),
+            effective: Vec::with_capacity(transitions),
+            candidate: RVector::zeros(levels),
+        }
+    }
+
+    /// Line-center optical depths from the most recent [`Self::solve_warm`] call.
+    #[must_use]
+    pub fn optical_depths(&self) -> &[f64] {
+        self.optical_depths.as_slice().unwrap_or(&[])
+    }
+
+    /// Solves optically thin statistical equilibrium in place without allocating.
+    ///
+    /// # Errors
+    /// Propagates [`ExcitationError`] from the linear population solve.
+    pub fn solve_optically_thin(
+        &mut self,
+        levels: &[Level],
+        collisions: &RMatrix,
+        lines: &[RadiativeCoupling],
+        populations: &mut RVector,
+    ) -> Result<(), ExcitationError> {
+        let n = levels.len();
+        if populations.len() != n {
+            *populations = RVector::zeros(n);
+        }
+        solve_with_rates(
+            levels,
+            collisions,
+            lines.iter().copied().map(Into::into),
+            populations,
+            &mut self.eq,
+        )
+    }
+
+    /// Solves local escape-probability equilibrium in place, warm-starting from
+    /// `populations` when it already holds a valid normalized distribution.
+    ///
+    /// Uses undamped fixed-point updates for the first 5 iterations (enabling
+    /// single-solve convergence on smooth time-integration steps), then
+    /// transitions to damped updates to suppress thick-line oscillations.
+    /// Returns the number of linear solves performed.
+    ///
+    /// # Errors
+    /// Returns [`ExcitationError`] for invalid inputs, nonpositive escape
+    /// probabilities, or failure to converge within 9999 iterations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_warm(
+        &mut self,
+        levels: &[Level],
+        collisions: &RMatrix,
+        lines: &[RadiativeCoupling],
+        column: f64,
+        width: DopplerWidth,
+        geometry: EscapeGeometry,
+        populations: &mut RVector,
+    ) -> Result<usize, ExcitationError> {
+        const POP_TOL: f64 = 1e-6;
+        const POP_FLOOR: f64 = 1e-8;
+        const UNDAMPED_ITERS: usize = 5;
+
+        let n = levels.len();
+        let n_lines = lines.len();
+        let has_warm_start = populations.len() == n
+            && populations.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && populations.sum() > 0.0;
+        if !has_warm_start {
+            if populations.len() != n {
+                *populations = RVector::zeros(n);
+            }
+            solve_with_rates(
+                levels,
+                collisions,
+                lines.iter().copied().map(Into::into),
+                populations,
+                &mut self.eq,
+            )?;
+        }
+
+        self.scales.clear();
+        self.scales.reserve(n_lines);
+        for line in lines {
+            if line.upper >= n || line.lower >= n {
+                return Err(ExcitationError::TransitionOutOfRange {
+                    upper: line.upper,
+                    lower: line.lower,
+                    levels: n,
+                });
+            }
+            let upper = &levels[line.upper];
+            let lower = &levels[line.lower];
+            let gap = upper.energy.as_wavenumber_cm_inv() - lower.energy.as_wavenumber_cm_inv();
+            let opacity = column * absorption_cross_section(gap.recip(), line.einstein_a, width);
+            let ratio = upper.weight / lower.weight;
+            let energy_k = gap * codata::SECOND_RADIATION_CONSTANT_CGS;
+            self.scales.push((opacity, ratio, energy_k));
+        }
+
+        if self.optical_depths.len() != n_lines {
+            self.optical_depths = RVector::zeros(n_lines);
+        }
+        update_optical_depths(lines, &self.scales, populations, &mut self.optical_depths);
+
+        self.effective.clear();
+        self.effective.extend_from_slice(lines);
+        if self.candidate.len() != n {
+            self.candidate = RVector::zeros(n);
+        }
+
+        for iteration in 1..=9999 {
+            for ((line, adjusted), &tau) in lines
+                .iter()
+                .zip(&mut self.effective)
+                .zip(&self.optical_depths)
+            {
+                let escape = geometry.probability(tau);
+                if !escape.is_finite() || escape <= 0.0 {
+                    return Err(ExcitationError::InvalidEscapeProbability {
+                        upper: line.upper,
+                        lower: line.lower,
+                        optical_depth: tau,
+                    });
+                }
+                adjusted.einstein_a = line.einstein_a * escape;
+            }
+            solve_with_rates(
+                levels,
+                collisions,
+                self.effective.iter().copied().map(Into::into),
+                &mut self.candidate,
+                &mut self.eq,
+            )?;
+            let populations_stable = populations
+                .iter()
+                .zip(&self.candidate)
+                .all(|(&old, &new)| (old - new).abs() <= POP_TOL * old.max(new).max(POP_FLOOR));
+            if populations_stable {
+                populations.assign(&self.candidate);
+                update_optical_depths(lines, &self.scales, populations, &mut self.optical_depths);
+                return Ok(iteration);
+            }
+            if iteration <= UNDAMPED_ITERS {
+                populations.assign(&self.candidate);
+            } else if iteration <= 10 {
+                populations
+                    .zip_mut_with(&self.candidate, |old, &new| *old = f64::midpoint(*old, new));
+            } else {
+                populations
+                    .zip_mut_with(&self.candidate, |old, &new| *old = 0.7 * *old + 0.3 * new);
+            }
+            update_optical_depths(lines, &self.scales, populations, &mut self.optical_depths);
+        }
+        Err(ExcitationError::DidNotConverge { iterations: 9999 })
+    }
+}
+
 /// Converged fractional populations and line-center optical depths from
 /// [`escape_probability_equilibrium`], in input order.
 #[derive(Clone, Debug, PartialEq)]
@@ -691,6 +865,7 @@ impl From<AliTransition> for RadiativeRates {
     }
 }
 
+#[derive(Clone, Debug, Default)]
 struct EquilibriumWorkspace {
     rates: RMatrix,
     visited: Vec<bool>,
@@ -1258,6 +1433,44 @@ mod tests {
             } else {
                 assert!(trapped_rad * expected_sign > 0.0);
             }
+
+            // Warm-start workspace check: matches cold-start cooling and converges in 1 iter on small step.
+            let mut ws = super::EscapeProbabilityWorkspace::new(2, 1);
+            let mut pops = RVector::zeros(0);
+            let cold_iters = ws
+                .solve_warm(
+                    &levels,
+                    &collisions,
+                    &lines,
+                    1e15,
+                    width,
+                    EscapeGeometry::PlaneParallelSlab,
+                    &mut pops,
+                )
+                .unwrap();
+            assert!(cold_iters >= 1);
+            let warm_rad = net_radiative_cooling(
+                &levels,
+                &lines,
+                pops.as_slice().unwrap(),
+                Some((ws.optical_depths(), EscapeGeometry::PlaneParallelSlab)),
+            )
+            .unwrap();
+            assert!((warm_rad - trapped_rad).abs() <= 1e-5 * gross_rate);
+
+            // Re-solving from converged populations finishes in 1 solve.
+            let warm_iters = ws
+                .solve_warm(
+                    &levels,
+                    &collisions,
+                    &lines,
+                    1e15,
+                    width,
+                    EscapeGeometry::PlaneParallelSlab,
+                    &mut pops,
+                )
+                .unwrap();
+            assert_eq!(warm_iters, 1);
         }
     }
 }
