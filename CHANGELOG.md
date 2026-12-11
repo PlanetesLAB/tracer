@@ -2,6 +2,18 @@
 
 All notable changes to `tracer` are documented in this file.
 
+## [1.1.2] - 2026-12-11
+
+### Changed
+
+- Pin `spectre` to `v1.0.1` so `planetes-ext` resolves to a single version (`v1.15.1`).
+
+## [1.1.1] - 2026-12-11
+
+### Changed
+
+- Update `planetes-ext` to `v1.15.1` and align dependency versions.
+
 ## [1.1.0] - 2026-12-11
 
 ### Added

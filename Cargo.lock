@@ -125,16 +125,6 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "planetes-ext"
-version = "1.14.0"
-source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.14.0#21ced0baed613c8b48dabec532a964c9b0b2c2b7"
-dependencies = [
- "codata",
- "ndarray",
- "num-traits",
-]
-
-[[package]]
-name = "planetes-ext"
 version = "1.15.1"
 source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.15.1#362579a14d8c8c4538cd2cdb8e42e8ec8e984ab6"
 dependencies = [
@@ -190,12 +180,12 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "spectre"
-version = "1.0.0"
-source = "git+https://github.com/PlanetesLAB/spectre.git?tag=v1.0.0#bd66a035535882a4ce95b0eb5373a5ecfe61de8b"
+version = "1.0.1"
+source = "git+https://github.com/PlanetesLAB/spectre.git?tag=v1.0.1#57e68b7dc96d38ffd4d432077d827223530bc8da"
 dependencies = [
  "codata",
  "fitsio",
- "planetes-ext 1.14.0",
+ "planetes-ext",
  "thiserror",
 ]
 
@@ -232,11 +222,11 @@ dependencies = [
 
 [[package]]
 name = "tracer"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "codata",
  "ndarray",
- "planetes-ext 1.15.1",
+ "planetes-ext",
  "spectre",
  "thiserror",
 ]
