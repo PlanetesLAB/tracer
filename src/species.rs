@@ -179,6 +179,26 @@ pub fn collision_rate_matrix(
     Ok(rates)
 }
 
+#[inline]
+fn temperature_bracket(temperature_k: f64, grid: &[f64]) -> (usize, usize, f64) {
+    let last = grid.len() - 1;
+    if last == 0 || temperature_k <= grid[0] {
+        return (0, 0, 0.0);
+    }
+    if temperature_k >= grid[last] {
+        return (last, last, 0.0);
+    }
+    let hi = grid.partition_point(|&t| t < temperature_k).clamp(1, last);
+    let lo = hi - 1;
+    let span = grid[hi] - grid[lo];
+    let frac = if span > 0.0 {
+        (temperature_k - grid[lo]) / span
+    } else {
+        0.0
+    };
+    (lo, hi, frac)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accumulate_collision_pair(
     rates: &mut RMatrix,
@@ -366,6 +386,70 @@ impl Species {
         partner_densities: &[(&str, f64)],
     ) -> RMatrix {
         let mut rates = RMatrix::zeros((self.levels.len(), self.levels.len()));
+        self.collision_rate_matrix_into(temperature_k, partner_densities, &mut rates);
+        rates
+    }
+
+    /// Fills `rates` with the collisional rate matrix $C_{ij}$ ($\mathrm{s^{-1}}$)
+    /// at `temperature_k` ($\mathrm{K}$), reusing the existing allocation when
+    /// `rates` already has shape `(n_levels, n_levels)`.
+    pub fn collision_rate_matrix_into(
+        &self,
+        temperature_k: f64,
+        partner_densities: &[(&str, f64)],
+        rates: &mut RMatrix,
+    ) {
+        const STACK_LEVELS: usize = 128;
+
+        let n = self.levels.len();
+        if rates.dim() == (n, n) {
+            rates.fill(0.0);
+        } else {
+            *rates = RMatrix::zeros((n, n));
+        }
+        if n == 0 {
+            return;
+        }
+        let inv_t = if temperature_k > 0.0 {
+            codata::SECOND_RADIATION_CONSTANT_CGS / temperature_k
+        } else {
+            f64::INFINITY
+        };
+        let mut e_min = f64::INFINITY;
+        let mut e_max = f64::NEG_INFINITY;
+        for level in &self.levels {
+            let e = level.energy.as_wavenumber_cm_inv();
+            if e < e_min {
+                e_min = e;
+            }
+            if e > e_max {
+                e_max = e;
+            }
+        }
+        // Precompute shifted Boltzmann weights g_i * exp(-(E_i - E_min) / T) once per level
+        // when the full energy span cannot underflow, avoiding O(N^2) exp() evaluations.
+        let use_boltz = inv_t.is_finite() && (e_max - e_min) * inv_t < 650.0;
+        let mut boltz_stack = [0.0_f64; STACK_LEVELS];
+        let mut boltz_heap: Vec<f64> = Vec::new();
+        let boltz: &[f64] = if use_boltz {
+            if n <= STACK_LEVELS {
+                for (i, level) in self.levels.iter().enumerate() {
+                    let de = level.energy.as_wavenumber_cm_inv() - e_min;
+                    boltz_stack[i] = level.weight * (-de * inv_t).exp();
+                }
+                &boltz_stack[..n]
+            } else {
+                boltz_heap.reserve_exact(n);
+                for level in &self.levels {
+                    let de = level.energy.as_wavenumber_cm_inv() - e_min;
+                    boltz_heap.push(level.weight * (-de * inv_t).exp());
+                }
+                &boltz_heap
+            }
+        } else {
+            &[]
+        };
+
         for &(name, density) in partner_densities {
             if density == 0.0 {
                 continue;
@@ -373,20 +457,38 @@ impl Species {
             let Some(partner) = self.partners.iter().find(|p| p.name == name) else {
                 continue;
             };
-            for ct in &partner.transitions {
-                accumulate_collision_pair(
-                    &mut rates,
-                    &self.levels,
-                    temperature_k,
-                    density,
-                    &partner.temperatures_k,
-                    ct.upper,
-                    ct.lower,
-                    &ct.coefficients,
-                );
+            let (lo, hi, frac) = temperature_bracket(temperature_k, &partner.temperatures_k);
+            if use_boltz {
+                for ct in &partner.transitions {
+                    let k = if lo == hi {
+                        ct.coefficients[lo]
+                    } else {
+                        let k0 = ct.coefficients[lo];
+                        k0 + frac * (ct.coefficients[hi] - k0)
+                    };
+                    let downward = density * k;
+                    rates[[ct.upper, ct.lower]] += downward;
+                    rates[[ct.lower, ct.upper]] += downward * (boltz[ct.upper] / boltz[ct.lower]);
+                }
+            } else {
+                for ct in &partner.transitions {
+                    let k = if lo == hi {
+                        ct.coefficients[lo]
+                    } else {
+                        let k0 = ct.coefficients[lo];
+                        k0 + frac * (ct.coefficients[hi] - k0)
+                    };
+                    let downward = density * k;
+                    let gap_k = codata::SECOND_RADIATION_CONSTANT_CGS
+                        * (self.levels[ct.upper].energy.as_wavenumber_cm_inv()
+                            - self.levels[ct.lower].energy.as_wavenumber_cm_inv());
+                    rates[[ct.upper, ct.lower]] += downward;
+                    rates[[ct.lower, ct.upper]] += downward
+                        * (self.levels[ct.upper].weight / self.levels[ct.lower].weight)
+                        * (-gap_k / temperature_k).exp();
+                }
             }
         }
-        rates
     }
 
     /// Evaluates [`RadiativeCoupling`] entries for all radiative transitions
