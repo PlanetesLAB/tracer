@@ -10,7 +10,6 @@ use ndarray::Axis;
 use ndarray::linalg::general_mat_mul;
 use ndarray::s;
 use planetes_ext::arrays::CompensatedSum;
-use planetes_ext::special::ng_coefficients;
 use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::Level;
 use thiserror::Error;
@@ -723,11 +722,13 @@ fn excitation_temperature(
 /// # Ng acceleration
 ///
 /// Ng extrapolates the populations toward their fixed point using four
-/// consecutive solves via [`planetes_ext::special::ng_coefficients`]. Set
-/// `ng_interval` to `Some(n)` to attempt extrapolation at multiples of `n`
-/// completed updates when four solved fields are available, or `None` to
-/// disable it. See [Ng (1974)](https://scixplorer.org/abs/1974JChPh..61.2680N)
-/// and [Olson et al. (1986), Section 5](https://scixplorer.org/abs/1986JQSRT..35..431O).
+/// consecutive solves with relative weights $w = \max(|x_0|, 10^{-6})^{-2}$,
+/// falling back to order-1 (Aitken) extrapolation when the two-mode normal
+/// matrix is ill-conditioned. Set `ng_interval` to `Some(n)` to attempt
+/// extrapolation at multiples of `n` completed updates when four solved fields
+/// are available, or `None` to disable it. See
+/// [Ng (1974)](https://scixplorer.org/abs/1974JChPh..61.2680N) and
+/// [Olson et al. (1986), Section 5](https://scixplorer.org/abs/1986JQSRT..35..431O).
 ///
 /// # Errors
 /// Returns [`ExcitationError`] when cell counts disagree, the transport
@@ -803,14 +804,58 @@ pub fn lambda_iteration<T: Into<RadiativeRates>>(
 }
 
 fn ng_extrapolate([current, previous, older, oldest]: [&[RVector]; 4]) -> Option<Vec<RVector>> {
-    let samples = current
+    // Weight by 1 / max(|x0|, floor)^2 (Olson, Auer & Buchler 1986, Section 5) so
+    // optically thick excited levels are not drowned out by ground-state populations.
+    const WEIGHT_FLOOR: f64 = 1e-6;
+    const COND_TOL: f64 = 1e-6;
+    const MAX_COEFF_L1: f64 = 20.0;
+
+    let mut d1_sq = 0.0_f64;
+    let mut d2_sq = 0.0_f64;
+    let mut d1_d2 = 0.0_f64;
+    let mut d0_d1 = 0.0_f64;
+    let mut d0_d2 = 0.0_f64;
+    for (((&x0, &x1), &x2), &x3) in current
         .iter()
         .flatten()
         .zip(previous.iter().flatten())
         .zip(older.iter().flatten())
         .zip(oldest.iter().flatten())
-        .map(|(((&x0, &x1), &x2), &x3)| ([x0, x1, x2, x3], 1.0));
-    let [a, b] = ng_coefficients(samples)?;
+    {
+        let scale = x0.abs().max(WEIGHT_FLOOR);
+        let w = (scale * scale).recip();
+        let d0 = x0 - x1;
+        let d1 = d0 - (x1 - x2);
+        let d2 = d0 - (x2 - x3);
+        d1_sq += d1 * d1 * w;
+        d2_sq += d2 * d2 * w;
+        d1_d2 += d1 * d2 * w;
+        d0_d1 += d0 * d1 * w;
+        d0_d2 += d0 * d2 * w;
+    }
+
+    // Order-1 (Aitken) Ng fallback when two-mode normal equations are nearly collinear.
+    let aitken = || -> Option<[f64; 2]> {
+        if d1_sq <= 0.0 {
+            return None;
+        }
+        let a1 = d0_d1 / d1_sq;
+        (a1.is_finite() && (-MAX_COEFF_L1..=1.0).contains(&a1)).then_some([a1, 0.0])
+    };
+
+    let diag_prod = d1_sq * d2_sq;
+    let det = diag_prod - d1_d2 * d1_d2;
+    let [a, b] = if det > COND_TOL * diag_prod {
+        let a = (d0_d1 * d2_sq - d0_d2 * d1_d2) / det;
+        let b = (d1_sq * d0_d2 - d1_d2 * d0_d1) / det;
+        if a.is_finite() && b.is_finite() && a.abs() + b.abs() <= MAX_COEFF_L1 {
+            [a, b]
+        } else {
+            aitken()?
+        }
+    } else {
+        aitken()?
+    };
 
     current
         .iter()
@@ -1472,5 +1517,26 @@ mod tests {
                 .unwrap();
             assert_eq!(warm_iters, 1);
         }
+    }
+
+    #[test]
+    fn ng_extrapolate_handles_single_mode_slow_decay_without_overshoot() {
+        let target = [0.9996_f64, 0.0004_f64];
+        let lam = 0.7_f64;
+        let step = |k: i32, eps: f64| {
+            let p1 = target[1] + 2e-4 * lam.powi(k) + eps;
+            RVector::from_vec(vec![1.0 - p1, p1])
+        };
+        let x3 = vec![step(0, 0.0)];
+        let x2 = vec![step(1, 1e-9)];
+        let x1 = vec![step(2, -1e-9)];
+        let x0 = vec![step(3, 1e-9)];
+        let ext = super::ng_extrapolate([&x0, &x1, &x2, &x3]).expect("ng should succeed");
+        let err_before = (x0[0][1] - target[1]).abs();
+        let err_after = (ext[0][1] - target[1]).abs();
+        assert!(
+            err_after < 0.05 * err_before,
+            "expected strong acceleration, got before={err_before:.3e} after={err_after:.3e}"
+        );
     }
 }
