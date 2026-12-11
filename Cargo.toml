@@ -7,7 +7,9 @@ documentation = "https://docs.planeteslab.org/tracer/"
 [dependencies]
 codata = "0.2.2"
 ndarray = "0.17.2"
-planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.14.0", features = ["ndarray"] }
+planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.15.1", features = [
+    "ndarray",
+] }
 spectre = { git = "https://github.com/PlanetesLAB/spectre.git", tag = "v1.0.0" }
 thiserror = "2.0.21"
 

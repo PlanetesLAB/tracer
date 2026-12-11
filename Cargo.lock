@@ -134,6 +134,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "planetes-ext"
+version = "1.15.1"
+source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.15.1#362579a14d8c8c4538cd2cdb8e42e8ec8e984ab6"
+dependencies = [
+ "codata",
+ "ndarray",
+ "num-traits",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -185,7 +195,7 @@ source = "git+https://github.com/PlanetesLAB/spectre.git?tag=v1.0.0#bd66a0355358
 dependencies = [
  "codata",
  "fitsio",
- "planetes-ext",
+ "planetes-ext 1.14.0",
  "thiserror",
 ]
 
@@ -226,7 +236,7 @@ version = "1.1.0"
 dependencies = [
  "codata",
  "ndarray",
- "planetes-ext",
+ "planetes-ext 1.15.1",
  "spectre",
  "thiserror",
 ]
