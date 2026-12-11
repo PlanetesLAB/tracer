@@ -2,6 +2,21 @@
 
 All notable changes to `tracer` are documented in this file.
 
+## [1.1.0] - 2026-12-11
+
+### Added
+
+- `Species::collision_rate_matrix_into` to fill an existing `(n_levels, n_levels)` collision rate matrix in place without allocating, hoisting temperature bracket lookups per partner and precomputing shifted Boltzmann weights once per level.
+- `EscapeProbabilityWorkspace` (`new`, `optical_depths`, `solve_optically_thin`, `solve_warm`) for allocation-free warm-started local escape-probability equilibrium solves.
+
+### Changed
+
+- `piecewise_constant_step` evaluates a 4-term Taylor expansion for $|\tau| \le 10^{-4}$ (zero transcendentals) and at most one `exp`/`exp_m1` call elsewhere.
+
+### Fixed
+
+- Weighted Ng acceleration in `lambda_iteration` by $\max(|x_0|, 10^{-6})^{-2}$ with conditioning and $L_1$-norm safeguards plus an order-1 (Aitken) fallback for slow single-mode geometric decay.
+
 ## [1.0.0] - 2026-12-08
 
 First stable release of `tracer`, providing molecular and atomic excitation, continuum and background radiation fields, Doppler line profiles and blending, formal radiative transfer, and spectral-image observables.
