@@ -410,18 +410,49 @@ pub fn piecewise_constant_step(
     }
 
     let tau = absorption * length;
-    let transmitted = transmitted_intensity(incident, tau);
+    if tau.abs() <= 1e-4 {
+        // 4-term Taylor series for (1 - exp(-tau)) / tau is accurate to < 1e-17 for |tau| <= 1e-4.
+        let mean_t = 1.0 - tau * (0.5 - tau * (1.0 / 6.0 - tau * (1.0 / 24.0)));
+        let exp_neg = 1.0 - tau * mean_t;
+        return incident.mul_add(exp_neg, emissivity * (length * mean_t));
+    }
+    if tau > 700.0 {
+        let transmitted = transmitted_intensity(incident, tau);
+        let emitted = if emissivity == 0.0 {
+            0.0
+        } else {
+            emissivity / absorption
+        };
+        return transmitted + emitted;
+    }
+    if tau < -700.0 {
+        let transmitted = transmitted_intensity(incident, tau);
+        let emitted = if emissivity == 0.0 {
+            0.0
+        } else {
+            (emissivity.ln() - (-absorption).ln() - tau).exp()
+        };
+        return transmitted + emitted;
+    }
+    if tau > 1.0 {
+        // Single exp(-tau) evaluation; no cancellation in 1 - exp(-tau) when tau > 1.
+        let exp_neg = (-tau).exp();
+        let emitted = if emissivity == 0.0 {
+            0.0
+        } else {
+            (emissivity / absorption) * (1.0 - exp_neg)
+        };
+        return incident.mul_add(exp_neg, emitted);
+    }
+    // Single exp_m1(-tau) evaluation covers both transmission and emission for -700 <= tau <= 1.
+    let one_minus_exp = -(-tau).exp_m1();
+    let exp_neg = 1.0 - one_minus_exp;
     let emitted = if emissivity == 0.0 {
         0.0
-    } else if tau < -700.0 {
-        (emissivity.ln() - (-absorption).ln() - tau).exp()
-    } else if tau > 1.0 {
-        // In a thick cell j L may overflow even for a finite source function.
-        (emissivity / absorption) * -(-tau).exp_m1()
     } else {
-        emissivity * (length * mean_transmission(tau))
+        emissivity * (length * (one_minus_exp / tau))
     };
-    transmitted + emitted
+    incident.mul_add(exp_neg, emitted)
 }
 
 /// Averages specific intensity along a uniform segment starting with `incident`
