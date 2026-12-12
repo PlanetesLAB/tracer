@@ -1,6 +1,6 @@
 [package]
 name = "tracer"
-version = "1.1.2"
+version = "1.1.3"
 edition = "2024"
 documentation = "https://docs.planeteslab.org/tracer/"
 
@@ -10,7 +10,7 @@ ndarray = "0.17.2"
 planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.15.1", features = [
     "ndarray",
 ] }
-spectre = { git = "https://github.com/PlanetesLAB/spectre.git", tag = "v1.0.1" }
+spectre = { git = "https://github.com/PlanetesLAB/spectre.git", tag = "v2.0.0" }
 thiserror = "2.0.21"
 
 [profile.release]

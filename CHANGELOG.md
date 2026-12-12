@@ -2,6 +2,12 @@
 
 All notable changes to `tracer` are documented in this file.
 
+## [1.1.3] - 2026-12-12
+
+### Changed
+
+- Pin `spectre` to `v2.0.0`.
+
 ## [1.1.2] - 2026-12-11
 
 ### Changed
