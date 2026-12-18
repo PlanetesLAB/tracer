@@ -2,6 +2,13 @@
 
 All notable changes to `tracer` are documented in this file.
 
+## [1.1.4] - 2026-12-18
+
+### Changed
+
+- Pin `planetes-ext` to `v1.15.2` and `spectre` to `v2.0.1`.
+- Added `cargo-deny` supply-chain configuration (`deny.toml`), a 28-day Cargo dependency cooldown (`.cargo/config.toml`), weekly scheduled audit workflow, `license = "MIT"`, and `publish = false`.
+
 ## [1.1.3] - 2026-12-12
 
 ### Changed
