@@ -1,5 +1,6 @@
 //! Prepared radiative species, collision partners, and collisional rate matrices.
 
+use codata::PLANCK_CONSTANT_CGS;
 use codata::aliases::C_CGS;
 use planetes_ext::interp::linear;
 use planetes_ext::physics::photon_occupation;
@@ -8,7 +9,7 @@ use spectre::database::Level;
 use spectre::database::lamda::LamdaData;
 use thiserror::Error;
 
-use crate::excitation::{EscapeGeometry, ExcitationError};
+use crate::excitation::{EscapeGeometry, ExcitationError, ExcitationMethod};
 use crate::excitation::{EscapeProbabilitySolution, RadiativeCoupling};
 use crate::excitation::{
     escape_probability_equilibrium, lte_populations, net_radiative_cooling, statistical_equilibrium,
@@ -77,6 +78,16 @@ pub struct Transition {
     pub einstein_a: f64,
     /// Rest frequency $\nu_0$ in $\mathrm{Hz}$ under the chosen [`FrequencyConvention`].
     pub frequency_hz: f64,
+}
+
+impl Transition {
+    /// Einstein stimulated-emission coefficient
+    /// $B_{ul} = c^{2} A_{ul} / (2 h \nu_{0}^{3})$ in CGS specific-intensity units
+    /// ($\mathrm{cm^{2}\,erg^{-1}\,Hz\,sr}$).
+    #[must_use]
+    pub fn einstein_b_ul(self) -> f64 {
+        self.einstein_a / ((2.0 * PLANCK_CONSTANT_CGS / C_CGS.powi(2)) * self.frequency_hz.powi(3))
+    }
 }
 
 /// Thermal para- and ortho-$\mathrm{H_2}$ number densities in the input unit.
@@ -239,6 +250,7 @@ pub struct Species {
     name: String,
     molecular_weight: f64,
     levels: Vec<Level>,
+    level_labels: Vec<String>,
     transitions: Vec<Transition>,
     partners: Vec<OwnedCollisionPartner>,
 }
@@ -246,8 +258,9 @@ pub struct Species {
 impl Species {
     /// Prepares a radiative species from a parsed LAMDA datafile.
     ///
-    /// Maps 1-based LAMDA level identifiers onto zero-based indices and validates
-    /// all radiative and collisional references once.
+    /// Maps 1-based LAMDA level identifiers onto zero-based indices, validates
+    /// all radiative and collisional references once, and drops any downward
+    /// collisional rows whose upper-level energy lies below the lower-level energy.
     ///
     /// # Errors
     /// Returns [`SpeciesError`] if the catalogue has no levels, references an
@@ -260,6 +273,11 @@ impl Species {
         if levels.is_empty() {
             return Err(SpeciesError::EmptyLevels);
         }
+        let level_labels: Vec<String> = data
+            .level_metadata()
+            .iter()
+            .map(|meta| meta.label.clone())
+            .collect();
 
         let mut transitions = Vec::with_capacity(data.radset.len());
         for (index, rad) in data.radset.iter().enumerate() {
@@ -318,6 +336,12 @@ impl Species {
                         temperatures: coll_set.temps.len(),
                     });
                 }
+                // Downward collisional rates require E_up >= E_low for detailed balance.
+                if levels[upper].energy.as_wavenumber_cm_inv()
+                    < levels[lower].energy.as_wavenumber_cm_inv()
+                {
+                    continue;
+                }
                 owned_transitions.push(OwnedCollisionalTransition {
                     upper,
                     lower,
@@ -336,6 +360,7 @@ impl Species {
             name: data.name.clone(),
             molecular_weight: data.weight,
             levels,
+            level_labels,
             transitions,
             partners,
         })
@@ -359,15 +384,117 @@ impl Species {
         &self.levels
     }
 
+    /// Quantum-number labels of each level in zero-based order, as recorded in the catalogue.
+    #[must_use]
+    pub fn level_labels(&self) -> &[String] {
+        &self.level_labels
+    }
+
     /// Radiative transitions in catalogue order.
     #[must_use]
     pub fn transitions(&self) -> &[Transition] {
         &self.transitions
     }
 
+    /// Einstein absorption coefficient $B_{lu} = (g_{u} / g_{l}) B_{ul}$ for radiative
+    /// transition `transition`, in CGS specific-intensity units
+    /// ($\mathrm{cm^{2}\,erg^{-1}\,Hz\,sr}$).
+    ///
+    /// # Errors
+    /// Returns [`SpeciesError::TransitionOutOfRange`] if `transition` is out of range.
+    pub fn einstein_b_lu(&self, transition: usize) -> Result<f64, SpeciesError> {
+        let t = self
+            .transitions
+            .get(transition)
+            .ok_or(SpeciesError::TransitionOutOfRange {
+                index: transition,
+                count: self.transitions.len(),
+            })?;
+        Ok(t.einstein_b_ul() * (self.levels[t.upper].weight / self.levels[t.lower].weight))
+    }
+
     /// Names of collision partners present in the species' rate tables.
     pub fn partner_names(&self) -> impl Iterator<Item = &str> {
         self.partners.iter().map(|partner| partner.name.as_str())
+    }
+
+    /// Returns whether at least one collision partner present in this species'
+    /// rate tables has a positive density in `partner_densities`.
+    #[must_use]
+    pub fn has_any_partner(&self, partner_densities: &[(&str, f64)]) -> bool {
+        self.partners.iter().any(|partner| {
+            partner_densities
+                .iter()
+                .any(|&(name, density)| name == partner.name && density > 0.0)
+        })
+    }
+
+    /// Selects a local [`ExcitationMethod`] across all `relevant_transitions` and
+    /// thermally populated transitions (upper or lower LTE fractional population
+    /// $\ge 10^{-4}$), applying [`ExcitationMethod::select`] to each transition's
+    /// downward collision-to-$A_{ul}$ ratio and LTE line-center optical depth
+    /// $\alpha_{0} L$.
+    #[must_use]
+    pub fn select_excitation_method(
+        &self,
+        collisions: &RMatrix,
+        lte: &[f64],
+        number_density: f64,
+        length_scale_cm: f64,
+        width: DopplerWidth,
+        relevant_transitions: &[usize],
+    ) -> ExcitationMethod {
+        const POPULATION_FLOOR: f64 = 1e-4;
+
+        let n_levels = self.levels.len();
+        let mut needs_optically_thin = false;
+        let mut checked_any = false;
+
+        for (itr, tr) in self.transitions.iter().enumerate() {
+            let is_relevant = relevant_transitions.contains(&itr)
+                || lte[tr.lower] >= POPULATION_FLOOR
+                || lte[tr.upper] >= POPULATION_FLOOR;
+            if !is_relevant {
+                continue;
+            }
+            checked_any = true;
+
+            let tau = if number_density > 0.0 && length_scale_cm > 0.0 {
+                let weight_ratio = self.levels[tr.upper].weight / self.levels[tr.lower].weight;
+                let center = LineCoefficients::from_populations(
+                    tr.frequency_hz,
+                    tr.einstein_a,
+                    weight_ratio,
+                    number_density * lte[tr.upper],
+                    number_density * lte[tr.lower],
+                    width,
+                );
+                center.absorption * length_scale_cm
+            } else {
+                0.0
+            };
+            let c_down: f64 = (0..n_levels)
+                .filter(|&j| j < tr.upper)
+                .map(|j| collisions[[tr.upper, j]])
+                .sum();
+            let ratio = if tr.einstein_a > 0.0 {
+                c_down / tr.einstein_a
+            } else {
+                f64::INFINITY
+            };
+
+            match ExcitationMethod::select(ratio, tau) {
+                ExcitationMethod::EscapeProbability => return ExcitationMethod::EscapeProbability,
+                ExcitationMethod::OpticallyThin => needs_optically_thin = true,
+                ExcitationMethod::Lte => {}
+            }
+        }
+
+        if !checked_any || !needs_optically_thin {
+            ExcitationMethod::Lte
+        } else {
+            ExcitationMethod::OpticallyThin
+        }
     }
 
     /// Fractional LTE populations at `temperature_k` ($\mathrm{K}$).
@@ -650,5 +777,86 @@ impl Species {
             width,
             background_intensity,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use spectre::database::lamda::LamdaData;
+
+    use super::FrequencyConvention;
+    use super::Species;
+    use crate::excitation::ExcitationMethod;
+    use crate::line::DopplerWidth;
+
+    const SAMPLE_LAMDA: &str = "\
+!MOLECULE
+CO
+!MOLECULAR WEIGHT
+28.0
+!NUMBER OF ENERGY LEVELS
+2
+!LEVEL + ENERGIES(cm^-1) + WEIGHT + J
+1 0.0 1.0 0
+2 3.845 3.0 1
+!NUMBER OF RADIATIVE TRANSITIONS
+1
+!TRANS + UP + LOW + EINSTEINA(s^-1) + FREQ(GHz) + E_u(K)
+1 2 1 7.203e-8 115.2712 5.53
+!NUMBER OF COLL PARTNERS
+1
+!COLLISIONS BETWEEN
+1 H2
+!NUMBER OF COLL TRANS
+2
+!NUMBER OF COLL TEMPS
+2
+!COLL TEMPS
+10.0 100.0
+!TRANS + UP + LOW + COLLRATES(cm^3 s^-1)
+1 2 1 3.0e-11 4.0e-11
+2 1 2 9.9e-10 9.9e-10
+";
+
+    #[test]
+    fn from_lamda_drops_inverted_collisions_and_exposes_labels_and_einstein_b() {
+        let lamda = LamdaData::from_reader(SAMPLE_LAMDA.as_bytes()).unwrap();
+        let species = Species::from_lamda(&lamda, FrequencyConvention::Tabulated).unwrap();
+
+        assert_eq!(species.level_labels(), &["0", "1"]);
+        assert!(species.has_any_partner(&[("H2", 1e4)]));
+        assert!(!species.has_any_partner(&[("H2", 0.0), ("He", 1e4)]));
+
+        // Inverted row (1 -> 2, E_up < E_low) must be dropped rather than amplifying C[1,0].
+        let c = species.collision_rate_matrix(10.0, &[("H2", 1.0)]);
+        assert!((c[[1, 0]] - 3.0e-11).abs() < 1e-24);
+
+        let b_ul = species.transitions()[0].einstein_b_ul();
+        let b_lu = species.einstein_b_lu(0).unwrap();
+        assert!((b_lu - 3.0 * b_ul).abs() < 1e-12 * b_lu);
+    }
+
+    #[test]
+    fn select_excitation_method_tracks_density_and_optical_depth_regimes() {
+        let lamda = LamdaData::from_reader(SAMPLE_LAMDA.as_bytes()).unwrap();
+        let species = Species::from_lamda(&lamda, FrequencyConvention::Tabulated).unwrap();
+        let lte = species.lte_populations(50.0);
+        let width = DopplerWidth::from_b(2.0e4).unwrap();
+
+        let c_high = species.collision_rate_matrix(50.0, &[("H2", 1e9)]);
+        assert_eq!(
+            species.select_excitation_method(&c_high, &lte, 1e-3, 1e10, width, &[0]),
+            ExcitationMethod::Lte
+        );
+
+        let c_low = species.collision_rate_matrix(50.0, &[("H2", 1e1)]);
+        assert_eq!(
+            species.select_excitation_method(&c_low, &lte, 1e-8, 1e10, width, &[0]),
+            ExcitationMethod::OpticallyThin
+        );
+        assert_eq!(
+            species.select_excitation_method(&c_low, &lte, 1e3, 1e16, width, &[0]),
+            ExcitationMethod::EscapeProbability
+        );
     }
 }
