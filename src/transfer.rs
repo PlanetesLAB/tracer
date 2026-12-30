@@ -2,11 +2,15 @@
 //! interpolation, characteristic sweeps, and successive orders of scattering.
 
 use std::error::Error;
+use std::f64::consts::PI;
 use std::mem;
 
+use planetes_ext::quadrature::gauss_legendre;
+use planetes_ext::types::Vec3;
 use thiserror::Error;
 
 use crate::line::LineCoefficients;
+use crate::radiation::ContinuumEmissivity;
 
 /// Errors returned by short-characteristic transfer, sweeps, and scattering solvers.
 #[non_exhaustive]
@@ -756,10 +760,215 @@ pub fn successive_scattering_orders(
     Err(TransferError::ScatteringDidNotConverge { max_orders })
 }
 
+/// Six-point Gauss–Legendre polar quadrature $(\mu, w_{\mu})$ on $[-1, 1]$ ($\sum w_{\mu} = 2$).
+const GAUSS_LEGENDRE_MU_6: [(f64, f64); 6] = [
+    (-0.932_469_514_203_152, 0.171_324_492_379_170_36),
+    (-0.661_209_386_466_264_5, 0.360_761_573_048_138_6),
+    (-0.238_619_186_083_196_93, 0.467_913_934_572_691_04),
+    (0.238_619_186_083_196_93, 0.467_913_934_572_691_04),
+    (0.661_209_386_466_264_5, 0.360_761_573_048_138_6),
+    (0.932_469_514_203_152, 0.171_324_492_379_170_36),
+];
+
+/// Relative threshold below which a transition's integrated line opacity and
+/// emission are indistinguishable from the fixed continuum and boundary field.
+const NONLOCAL_TRANSITION_CONTINUUM_TOL: f64 = 1e-8;
+
+/// One angular quadrature direction on the unit sphere (forward propagation
+/// toward the target cell) paired with its solid-angle weight ($\mathrm{sr}$).
+#[derive(Clone, Copy, Debug)]
+pub struct AngularDirection {
+    /// Unit propagation direction $\hat{\mathbf{n}}$ arriving at the target cell.
+    pub direction: Vec3,
+    /// Solid-angle weight $\Delta\Omega$ ($\mathrm{sr}$); weights sum to $4\pi$.
+    pub solid_angle: f64,
+}
+
+/// Builds a tensor-product spherical quadrature rule combining `n_polar`-point
+/// Gauss–Legendre polar cosines $\mu \in [-1, 1]$ with `n_azimuth` uniform
+/// azimuthal midpoints.
+///
+/// When `azimuthal_symmetry` is `true`, azimuths are sampled on $[0, \pi]$ and
+/// each weight is doubled to account for $\phi \leftrightarrow -\phi$ mirror
+/// symmetry (weights still sum to $4\pi$). When `false`, azimuths span $[0, 2\pi]$.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn spherical_quadrature(
+    n_polar: usize,
+    n_azimuth: usize,
+    azimuthal_symmetry: bool,
+) -> Vec<AngularDirection> {
+    if n_polar == 0 || n_azimuth == 0 {
+        return Vec::new();
+    }
+    let phi_span = if azimuthal_symmetry { PI } else { 2.0 * PI };
+    let dphi_weight = 2.0 * PI / n_azimuth as f64;
+    let dphi_step = phi_span / n_azimuth as f64;
+
+    let mut dirs = Vec::with_capacity(n_polar * n_azimuth);
+    let mut push_ring = |mu: f64, w_mu: f64| {
+        let sin_theta = (1.0 - mu * mu).max(0.0).sqrt();
+        let solid_angle = w_mu * dphi_weight;
+        for q in 0..n_azimuth {
+            let phi = (q as f64 + 0.5) * dphi_step;
+            dirs.push(AngularDirection {
+                direction: Vec3::new(sin_theta * phi.cos(), sin_theta * phi.sin(), mu),
+                solid_angle,
+            });
+        }
+    };
+
+    if n_polar == 6 {
+        for &(mu, w_mu) in &GAUSS_LEGENDRE_MU_6 {
+            push_ring(mu, w_mu);
+        }
+    } else {
+        let (nodes, weights) = gauss_legendre(-1.0, 1.0, n_polar);
+        for (&mu, &w_mu) in nodes.iter().zip(weights.iter()) {
+            push_ring(mu, w_mu);
+        }
+    }
+    dirs
+}
+
+/// One upstream active-cell crossing along an incoming long characteristic,
+/// stored in forward propagation order toward the target cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacteristicSegment {
+    /// Active-cell index into the cell-major medium arrays.
+    pub cell: usize,
+    /// Path length through this cell in $\mathrm{cm}$.
+    pub length_cm: f64,
+    /// Projected gas velocity $\mathbf{v} \cdot \hat{\mathbf{n}}$ ($\mathrm{cm\,s^{-1}}$)
+    /// at the segment entrance.
+    pub v_in: f64,
+    /// Projected gas velocity ($\mathrm{cm\,s^{-1}}$) at the segment midpoint.
+    pub v_mid: f64,
+    /// Projected gas velocity ($\mathrm{cm\,s^{-1}}$) at the segment exit.
+    pub v_out: f64,
+}
+
+/// Precomputed incoming long characteristic arriving at a target cell center.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacteristicRay {
+    /// Solid-angle weight $\Delta\Omega$ ($\mathrm{sr}$).
+    pub solid_angle: f64,
+    /// Projected gas velocity $\mathbf{v} \cdot \hat{\mathbf{n}}$ ($\mathrm{cm\,s^{-1}}$)
+    /// at the target cell center.
+    pub v_self: f64,
+    /// Distance ($\mathrm{cm}$) from the upstream face of the target cell to its center.
+    pub self_length_cm: f64,
+    /// Index into `boundary_intensities` selecting the incident boundary spectrum.
+    pub boundary: usize,
+    /// Upstream cell crossings in forward propagation order from the boundary to the target cell.
+    pub upstream: Vec<CharacteristicSegment>,
+}
+
+/// Evaluates the fixed continuum-plus-boundary mean intensity $J_{\mathrm{cont}}$
+/// ($\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$) at `cell` across all
+/// radiative transitions.
+///
+/// `continuum_by_cell` is laid out cell-major with `n_transitions` entries per cell
+/// (empty when `has_continuum` is `false`). Each entry of `boundary_intensities`
+/// provides incident specific intensities across all `n_transitions` for the
+/// corresponding [`CharacteristicRay::boundary`] index.
+#[must_use]
+pub fn cell_continuum_mean_intensity(
+    cell: usize,
+    rays: &[CharacteristicRay],
+    continuum_by_cell: &[ContinuumEmissivity],
+    has_continuum: bool,
+    boundary_intensities: &[&[f64]],
+) -> Vec<f64> {
+    let n_tr = boundary_intensities.first().map_or(0, |b| b.len());
+    if n_tr == 0 {
+        return Vec::new();
+    }
+
+    if !has_continuum {
+        let mut bnd_weights = vec![0.0_f64; boundary_intensities.len()];
+        for ray in rays {
+            bnd_weights[ray.boundary] += ray.solid_angle / (4.0 * PI);
+        }
+        return (0..n_tr)
+            .map(|itr| {
+                bnd_weights
+                    .iter()
+                    .zip(boundary_intensities)
+                    .map(|(&w, bnd)| w * bnd[itr])
+                    .sum()
+            })
+            .collect();
+    }
+
+    let mut j_acc = vec![0.0_f64; n_tr];
+    let mut ray_i = vec![0.0_f64; n_tr];
+    let self_conts = &continuum_by_cell[cell * n_tr..(cell + 1) * n_tr];
+    for ray in rays {
+        ray_i.copy_from_slice(boundary_intensities[ray.boundary]);
+        for seg in &ray.upstream {
+            let u_conts = &continuum_by_cell[seg.cell * n_tr..(seg.cell + 1) * n_tr];
+            for (i_val, &u_cont) in ray_i.iter_mut().zip(u_conts) {
+                let s = u_cont.segment(seg.length_cm);
+                *i_val = i_val.mul_add(s.transmission(), s.emitted());
+            }
+        }
+        let w = ray.solid_angle / (4.0 * PI);
+        for ((acc, &i_val), &self_cont) in j_acc.iter_mut().zip(&ray_i).zip(self_conts) {
+            let s = self_cont.segment(ray.self_length_cm);
+            *acc += w * i_val.mul_add(s.transmission(), s.emitted());
+        }
+    }
+    j_acc
+}
+
+/// Identifies radiative transitions whose domain-integrated line opacity or
+/// emission can depart from the fixed continuum mean intensity beyond $10^{-8}$.
+///
+/// `cell_max_chord_cm` holds an upper bound on the path length ($\mathrm{cm}$)
+/// across each active cell, `line_by_cell` is cell-major with `n_transitions`
+/// entries per cell, and `min_j_cont_by_transition` gives the minimum fixed
+/// continuum mean intensity across solved cells for each transition.
+#[must_use]
+pub fn active_nonlocal_transitions(
+    n_transitions: usize,
+    cell_max_chord_cm: &[f64],
+    line_by_cell: &[LineCoefficients],
+    min_j_cont_by_transition: &[f64],
+) -> Vec<usize> {
+    let mut tau_sum = vec![0.0_f64; n_transitions];
+    let mut em_sum = vec![0.0_f64; n_transitions];
+    for (cell_idx, &chord) in cell_max_chord_cm.iter().enumerate() {
+        let row = &line_by_cell[cell_idx * n_transitions..(cell_idx + 1) * n_transitions];
+        for (itr, line) in row.iter().enumerate() {
+            tau_sum[itr] += line.absorption.abs() * chord;
+            em_sum[itr] += line.emissivity.max(0.0) * chord;
+        }
+    }
+    (0..n_transitions)
+        .filter(|&itr| {
+            let negligible = tau_sum[itr] < NONLOCAL_TRANSITION_CONTINUUM_TOL
+                && (em_sum[itr] == 0.0
+                    || (min_j_cont_by_transition[itr] > 0.0
+                        && em_sum[itr]
+                            < NONLOCAL_TRANSITION_CONTINUUM_TOL * min_j_cont_by_transition[itr]));
+            !negligible
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
+    use super::{CharacteristicRay, CharacteristicSegment};
     use super::{EmissionLimit, FormalTransferMethod};
-    use super::{diagonal_ali_step, mean_transmission, piecewise_constant_step};
+    use super::{
+        active_nonlocal_transitions, cell_continuum_mean_intensity, diagonal_ali_step,
+        mean_transmission, piecewise_constant_step, spherical_quadrature,
+    };
+    use crate::line::LineCoefficients;
+    use crate::radiation::ContinuumEmissivity;
 
     #[test]
     fn formal_transfer_selector_follows_optical_depth_and_stencil() {
@@ -818,5 +1027,81 @@ mod tests {
             assert_eq!(esc_li, 1.0);
             assert_eq!(i_li, exact);
         }
+    }
+
+    #[test]
+    fn spherical_quadrature_integrates_sphere_and_handles_symmetry() {
+        for (n_polar, n_az, sym) in [(6, 4, true), (4, 8, false)] {
+            let dirs = spherical_quadrature(n_polar, n_az, sym);
+            assert_eq!(dirs.len(), n_polar * n_az);
+            let total_omega: f64 = dirs.iter().map(|d| d.solid_angle).sum();
+            assert!((total_omega - 4.0 * PI).abs() < 1e-13);
+            for d in &dirs {
+                assert!((d.direction.norm() - 1.0).abs() < 1e-14);
+                if sym {
+                    assert!(d.direction.y > 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cell_continuum_mean_intensity_and_active_transition_filter() {
+        let rays = vec![
+            CharacteristicRay {
+                solid_angle: 2.0 * PI,
+                v_self: 0.0,
+                self_length_cm: 1e13,
+                boundary: 0,
+                upstream: vec![CharacteristicSegment {
+                    cell: 1,
+                    length_cm: 2e13,
+                    v_in: 0.0,
+                    v_mid: 0.0,
+                    v_out: 0.0,
+                }],
+            },
+            CharacteristicRay {
+                solid_angle: 2.0 * PI,
+                v_self: 0.0,
+                self_length_cm: 1e13,
+                boundary: 1,
+                upstream: Vec::new(),
+            },
+        ];
+
+        // Dust-free limit is the solid-angle-weighted boundary average.
+        let j_nodust =
+            cell_continuum_mean_intensity(0, &rays, &[], false, &[&[1.0, 2.0], &[3.0, 6.0]]);
+        assert!((j_nodust[0] - 2.0).abs() < 1e-14);
+        assert!((j_nodust[1] - 4.0).abs() < 1e-14);
+
+        // Isothermal blackbody equilibrium: if boundaries and dust share S = 5.0, J = 5.0.
+        let ext = 1e-13;
+        let cont = vec![
+            ContinuumEmissivity {
+                emissivity: 5.0 * ext,
+                extinction: ext,
+            };
+            4
+        ];
+        let j_iso =
+            cell_continuum_mean_intensity(0, &rays, &cont, true, &[&[5.0, 5.0], &[5.0, 5.0]]);
+        assert!((j_iso[0] - 5.0).abs() < 1e-14);
+        assert!((j_iso[1] - 5.0).abs() < 1e-14);
+
+        // Active transition filter keeps optically significant transition 1 and drops transition 0.
+        let lines = vec![
+            LineCoefficients {
+                emissivity: 0.0,
+                absorption: 1e-30,
+            },
+            LineCoefficients {
+                emissivity: 1e-20,
+                absorption: 1e-12,
+            },
+        ];
+        let active = active_nonlocal_transitions(2, &[1e13], &lines, &[1.0, 1.0]);
+        assert_eq!(active, vec![1]);
     }
 }

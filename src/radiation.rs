@@ -172,6 +172,25 @@ impl ContinuumCoefficients {
     }
 }
 
+/// Continuum emissivity and extinction in one cell at one frequency.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContinuumEmissivity {
+    /// Continuum emissivity $j_{\nu}$ in $\mathrm{erg\,s^{-1}\,cm^{-3}\,Hz^{-1}\,sr^{-1}}$.
+    pub emissivity: f64,
+    /// Continuum extinction $\alpha_{\nu}$ in $\mathrm{cm^{-1}}$.
+    pub extinction: f64,
+}
+
+impl ContinuumEmissivity {
+    /// Precomputes the piecewise-constant formal solution across a uniform segment of
+    /// length `length_cm` ($\mathrm{cm}$) via [`ContinuumSegment::from_emissivity`].
+    #[must_use]
+    #[inline]
+    pub fn segment(self, length_cm: f64) -> ContinuumSegment {
+        ContinuumSegment::from_emissivity(self.emissivity, self.extinction, length_cm)
+    }
+}
+
 /// Precomputed dust transmission and emission for a uniform segment at one wavelength.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContinuumSegment {
