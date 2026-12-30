@@ -201,6 +201,74 @@ impl ContinuumSegment {
         }
     }
 
+    /// Precomputes the piecewise-constant formal solution from emissivity
+    /// $j_{\nu}$ ($\mathrm{erg\,s^{-1}\,cm^{-3}\,Hz^{-1}\,sr^{-1}}$), extinction
+    /// $\alpha_{\nu} \ge 0$ ($\mathrm{cm}^{-1}$), and path length `length_cm` ($\mathrm{cm}$)
+    /// using at most one transcendental evaluation.
+    ///
+    /// Unlike [`Self::new`], this works directly with emissivity and therefore handles
+    /// optically thin or zero-extinction segments without dividing by $\alpha_{\nu}$.
+    #[must_use]
+    #[inline]
+    pub fn from_emissivity(emissivity: f64, extinction: f64, length_cm: f64) -> Self {
+        let tau = extinction * length_cm;
+        let (transmission, emitted) = if tau <= 0.0 {
+            (1.0, emissivity * length_cm)
+        } else if tau <= 1e-4 {
+            let mean_t = 1.0 - tau * (0.5 - tau * (1.0 / 6.0 - tau * (1.0 / 24.0)));
+            (1.0 - tau * mean_t, emissivity * length_cm * mean_t)
+        } else if tau > 700.0 {
+            let emitted = if emissivity == 0.0 {
+                0.0
+            } else {
+                emissivity / extinction
+            };
+            (0.0, emitted)
+        } else if tau > 1.0 {
+            let exp_neg = (-tau).exp();
+            let emitted = if emissivity == 0.0 {
+                0.0
+            } else {
+                (emissivity / extinction) * (1.0 - exp_neg)
+            };
+            (exp_neg, emitted)
+        } else {
+            let one_minus_exp = -(-tau).exp_m1();
+            let emitted = if emissivity == 0.0 {
+                0.0
+            } else {
+                emissivity * length_cm * (one_minus_exp / tau)
+            };
+            (1.0 - one_minus_exp, emitted)
+        };
+        Self {
+            optical_depth: tau,
+            transmission,
+            emitted,
+        }
+    }
+
+    /// Segment optical depth $\tau = \alpha_{\nu} L$.
+    #[must_use]
+    #[inline]
+    pub const fn optical_depth(self) -> f64 {
+        self.optical_depth
+    }
+
+    /// Segment transmittance $e^{-\tau}$.
+    #[must_use]
+    #[inline]
+    pub const fn transmission(self) -> f64 {
+        self.transmission
+    }
+
+    /// Self-emitted specific intensity leaving the segment.
+    #[must_use]
+    #[inline]
+    pub const fn emitted(self) -> f64 {
+        self.emitted
+    }
+
     /// Applies $I_{\mathrm{out}}=I_{\mathrm{in}}\exp(-\tau)+I_{\mathrm{emit}}$.
     /// Incident and returned specific intensities share the source function's units.
     #[must_use]
@@ -209,6 +277,53 @@ impl ContinuumSegment {
             incident.mul_add(self.transmission, self.emitted)
         } else {
             transmitted_intensity(incident, self.optical_depth) + self.emitted
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContinuumCoefficients, ContinuumSegment};
+    use crate::transfer::piecewise_constant_step;
+
+    #[test]
+    fn continuum_segment_from_emissivity_matches_piecewise_constant_across_regimes() {
+        let length = 2.5e13;
+        let incident = 1.7e-16;
+        let source = 3.2e-15;
+
+        // Zero-extinction limit.
+        let thin = ContinuumSegment::from_emissivity(1.2e-28, 0.0, length);
+        assert_eq!(thin.transmission(), 1.0);
+        assert_eq!(thin.emitted(), 1.2e-28 * length);
+        assert_eq!(
+            thin.advance(incident),
+            piecewise_constant_step(incident, 1.2e-28, 0.0, length)
+        );
+
+        // Taylor (tau <= 1e-4), moderate (1e-4 < tau <= 1), thick (1 < tau <= 700), opaque (tau > 700).
+        for tau in [1e-6, 1e-4, 0.3, 1.0, 4.5, 1000.0] {
+            let ext = tau / length;
+            let em = source * ext;
+            let seg = ContinuumSegment::from_emissivity(em, ext, length);
+            let direct = piecewise_constant_step(incident, em, ext, length);
+            let via_coeff = ContinuumSegment::new(
+                ContinuumCoefficients {
+                    extinction: ext,
+                    source_function: source,
+                },
+                length,
+            )
+            .advance(incident);
+            let got = seg.advance(incident);
+            assert!(
+                (got - direct).abs() <= 1e-14 * direct.abs().max(1e-300),
+                "tau={tau}: got={got}, direct={direct}"
+            );
+            assert!(
+                (got - via_coeff).abs() <= 1e-14 * via_coeff.abs().max(1e-300),
+                "tau={tau}: got={got}, via_coeff={via_coeff}"
+            );
         }
     }
 }

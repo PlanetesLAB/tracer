@@ -368,10 +368,14 @@ fn upwind_weights<const N: usize>(nodes: [f64; N], coordinate: f64) -> [f64; N] 
     })
 }
 
-/// Mean transmission from uniformly distributed emission sites to the exit.
-pub(crate) fn mean_transmission(tau: f64) -> f64 {
+/// Mean transmission $(1 - e^{-\tau}) / \tau$ from uniformly distributed emission
+/// sites to the exit of a segment with optical depth $\tau$.
+#[must_use]
+pub fn mean_transmission(tau: f64) -> f64 {
     if tau == 0.0 {
         1.0
+    } else if tau > 700.0 {
+        tau.recip()
     } else {
         -(-tau).exp_m1() / tau
     }
@@ -696,6 +700,7 @@ pub fn successive_scattering_orders(
 
 #[cfg(test)]
 mod tests {
+    use super::mean_transmission;
     use super::{EmissionLimit, FormalTransferMethod};
 
     #[test]
@@ -716,5 +721,13 @@ mod tests {
             FormalTransferMethod::select(5.0, true),
             FormalTransferMethod::Parabolic(EmissionLimit::Unattenuated)
         );
+    }
+
+    #[test]
+    fn mean_transmission_covers_thin_moderate_and_opaque_limits() {
+        assert_eq!(mean_transmission(0.0), 1.0);
+        let tau = 0.25;
+        assert!((mean_transmission(tau) - (1.0 - (-tau).exp()) / tau).abs() < 1e-15);
+        assert!((mean_transmission(1000.0) - 1e-3).abs() < 1e-18);
     }
 }
