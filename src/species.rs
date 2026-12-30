@@ -117,6 +117,43 @@ pub fn h2_spin_densities(total: f64, temperature_k: f64) -> H2SpinDensities {
     }
 }
 
+/// Steady-state para- and ortho-$\mathrm{H_2}$ densities under proton-exchange
+/// equilibrium, in the units of `total`.
+///
+/// Follows [Gerlich (1990)](https://scixplorer.org/abs/1990JChPh..92.2377G),
+/// clamped between a floor of $10^{-3}$
+/// ([Faure et al. 2013](https://scixplorer.org/abs/2013ApJ...770L...2F)) and
+/// the high-temperature ortho/para limit of $3$.
+#[must_use]
+pub fn h2_spin_densities_gerlich(total: f64, temperature_k: f64) -> H2SpinDensities {
+    const TEMPS: [f64; 16] = [
+        10.0, 30.0, 50.0, 70.0, 90.0, 110.0, 130.0, 150.0, 170.0, 190.0, 210.0, 230.0, 250.0,
+        270.0, 290.0, 310.0,
+    ];
+    const RATIOS: [f64; 16] = [
+        0.0, 0.033, 0.3049, 0.8316, 1.431, 1.879, 2.301, 2.612, 2.716, 2.774, 2.8929, 2.955, 2.873,
+        2.887, 2.918, 2.915,
+    ];
+    let ratio = if temperature_k < 10.0 {
+        0.0
+    } else if temperature_k < 100.0 {
+        9.35 * (-169.4 / temperature_k).exp()
+    } else if temperature_k <= 309.0 {
+        let i = TEMPS
+            .partition_point(|&x| x <= temperature_k)
+            .clamp(1, TEMPS.len() - 1);
+        let w = (temperature_k - TEMPS[i - 1]) / (TEMPS[i] - TEMPS[i - 1]);
+        RATIOS[i - 1] + w * (RATIOS[i] - RATIOS[i - 1])
+    } else {
+        3.0
+    };
+    let ratio = ratio.clamp(1e-3, 3.0);
+    H2SpinDensities {
+        para: total / (1.0 + ratio),
+        ortho: total * ratio / (1.0 + ratio),
+    }
+}
+
 /// Downward collisional rate coefficients ($\mathrm{cm^{3}\,s^{-1}}$) on a
 /// partner's temperature grid.
 #[derive(Clone, Copy, Debug)]
@@ -786,6 +823,7 @@ mod tests {
 
     use super::FrequencyConvention;
     use super::Species;
+    use super::h2_spin_densities_gerlich;
     use crate::excitation::ExcitationMethod;
     use crate::line::DopplerWidth;
 
@@ -858,5 +896,24 @@ CO
             species.select_excitation_method(&c_low, &lte, 1e3, 1e16, width, &[0]),
             ExcitationMethod::EscapeProbability
         );
+    }
+
+    #[test]
+    fn h2_spin_densities_gerlich_covers_all_temperature_regimes() {
+        let cold = h2_spin_densities_gerlich(1.0, 5.0);
+        assert!((cold.ortho / cold.para - 1e-3).abs() < 1e-15);
+        assert!((cold.ortho + cold.para - 1.0).abs() < 1e-15);
+
+        let low = h2_spin_densities_gerlich(2.0, 20.0);
+        let expected_low = 9.35 * (-169.4_f64 / 20.0).exp();
+        assert!((low.ortho / low.para - expected_low).abs() < 1e-12);
+        assert!((low.ortho + low.para - 2.0).abs() < 1e-15);
+
+        let mid = h2_spin_densities_gerlich(1.0, 200.0);
+        assert!((mid.ortho / mid.para - f64::midpoint(2.774, 2.8929)).abs() < 1e-12);
+
+        let hot = h2_spin_densities_gerlich(4.0, 400.0);
+        assert!((hot.ortho - 3.0).abs() < 1e-15);
+        assert!((hot.para - 1.0).abs() < 1e-15);
     }
 }
