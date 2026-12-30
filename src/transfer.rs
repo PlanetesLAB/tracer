@@ -483,6 +483,64 @@ pub fn mean_segment_intensity(incident: f64, emissivity: f64, absorption: f64, l
     incident.mul_add(transmission, emissivity * emission_length)
 }
 
+/// Evaluates the local self-segment effective intensity and diagonal ALI escape fraction
+/// $(I_{\mathrm{eff}},\, 1 - \Lambda^{*})$ for a piecewise-constant segment of length
+/// `length_cm` ($\mathrm{cm}$) containing continuum and line opacity.
+///
+/// With `use_ali = true`, $\alpha_{\mathrm{line}} > 0$,
+/// $\alpha_{\mathrm{tot}} = \alpha_{\mathrm{cont}} + \alpha_{\mathrm{line}} > 0$, and
+/// `length_cm > 0.0`, decomposes the segment exit intensity
+/// $I_{\mathrm{out}} = I_{\mathrm{eff}} + \Lambda^{*} S_{\mathrm{line}}$ into the
+/// external-plus-continuum contribution
+/// $I_{\mathrm{eff}} = I_{\mathrm{in}} e^{-\tau} + j_{\mathrm{cont}} (1 - e^{-\tau}) / \alpha_{\mathrm{tot}}$
+/// and the complement of the diagonal operator
+/// $1 - \Lambda^{*} = (\alpha_{\mathrm{cont}} + \alpha_{\mathrm{line}} e^{-\tau}) / \alpha_{\mathrm{tot}}$.
+///
+/// When `use_ali = false` or any positivity condition fails, falls back to ordinary
+/// Lambda iteration via [`piecewise_constant_step`] with escape fraction $1$.
+///
+/// Emissivities are in $\mathrm{erg\,s^{-1}\,cm^{-3}\,Hz^{-1}\,sr^{-1}}$, absorption
+/// coefficients in $\mathrm{cm}^{-1}$, and intensities in
+/// $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
+#[must_use]
+#[inline]
+pub fn diagonal_ali_step(
+    incident: f64,
+    continuum_emissivity: f64,
+    continuum_extinction: f64,
+    line_emissivity: f64,
+    line_absorption: f64,
+    length_cm: f64,
+    use_ali: bool,
+) -> (f64, f64) {
+    let total_absorption = continuum_extinction + line_absorption;
+    if use_ali && line_absorption > 0.0 && total_absorption > 0.0 && length_cm > 0.0 {
+        let tau = total_absorption * length_cm;
+        let exp_neg = if tau > 700.0 { 0.0 } else { (-tau).exp() };
+        let continuum_term = if continuum_emissivity == 0.0 {
+            0.0
+        } else if tau > 1.0 {
+            (continuum_emissivity / total_absorption) * -(-tau).exp_m1()
+        } else {
+            continuum_emissivity * length_cm * mean_transmission(tau)
+        };
+        (
+            incident * exp_neg + continuum_term,
+            (continuum_extinction + line_absorption * exp_neg) / total_absorption,
+        )
+    } else {
+        (
+            piecewise_constant_step(
+                incident,
+                continuum_emissivity + line_emissivity,
+                total_absorption,
+                length_cm,
+            ),
+            1.0,
+        )
+    }
+}
+
 /// Treatment of the interpolated emission in a short-characteristic formal step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmissionLimit {
@@ -700,8 +758,8 @@ pub fn successive_scattering_orders(
 
 #[cfg(test)]
 mod tests {
-    use super::mean_transmission;
     use super::{EmissionLimit, FormalTransferMethod};
+    use super::{diagonal_ali_step, mean_transmission, piecewise_constant_step};
 
     #[test]
     fn formal_transfer_selector_follows_optical_depth_and_stencil() {
@@ -729,5 +787,36 @@ mod tests {
         let tau = 0.25;
         assert!((mean_transmission(tau) - (1.0 - (-tau).exp()) / tau).abs() < 1e-15);
         assert!((mean_transmission(1000.0) - 1e-3).abs() < 1e-18);
+    }
+
+    #[test]
+    fn diagonal_ali_step_reconstructs_piecewise_constant_intensity() {
+        let length = 1.5e13;
+        let incident = 2.3e-16;
+        let s_cont = 1.1e-15;
+        let s_line = 4.7e-15;
+
+        for tau_tot in [1e-6, 0.4, 3.5, 900.0] {
+            let a_cont = 0.25 * tau_tot / length;
+            let a_line = 0.75 * tau_tot / length;
+            let j_cont = s_cont * a_cont;
+            let j_line = s_line * a_line;
+
+            let (i_eff, esc) =
+                diagonal_ali_step(incident, j_cont, a_cont, j_line, a_line, length, true);
+            let lambda_star = 1.0 - esc;
+            let reconstructed = lambda_star.mul_add(s_line, i_eff);
+            let exact = piecewise_constant_step(incident, j_cont + j_line, a_cont + a_line, length);
+            assert!(
+                (reconstructed - exact).abs() <= 1e-13 * exact.abs().max(1e-300),
+                "tau={tau_tot}: reconstructed={reconstructed}, exact={exact}"
+            );
+
+            // Ordinary Lambda iteration fallback (use_ali = false) matches piecewise_constant_step.
+            let (i_li, esc_li) =
+                diagonal_ali_step(incident, j_cont, a_cont, j_line, a_line, length, false);
+            assert_eq!(esc_li, 1.0);
+            assert_eq!(i_li, exact);
+        }
     }
 }
