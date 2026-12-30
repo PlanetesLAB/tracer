@@ -2,6 +2,18 @@
 
 All notable changes to `tracer` are documented in this file.
 
+## [1.2.0] - 2026-12-30
+
+### Added
+
+- **Continuum and local transfer helpers (`radiation`, `transfer`):** Exposed `transfer::mean_transmission`, added single-transcendental `ContinuumSegment::from_emissivity` (with `optical_depth`, `transmission`, and `emitted` accessors), added `radiation::ContinuumEmissivity`, and added `transfer::diagonal_ali_step`.
+- **Species and $\mathrm{H_2}$ spin helpers (`species`):** Added `Species::level_labels`, `Transition::einstein_b_ul`, `Species::einstein_b_lu`, `Species::has_any_partner`, `Species::select_excitation_method`, inverted collisional-row filtering ($E_{\mathrm{up}} < E_{\mathrm{low}}$) in `Species::from_lamda`, and Gerlich (1990) / Faure et al. (2013) $\mathrm{H_2}$ spin partitioning (`h2_spin_densities_gerlich`).
+- **Grid-agnostic nonlocal ALI ray sweep (`transfer`):** Added `AngularDirection`, `spherical_quadrature`, `CharacteristicSegment`, `CharacteristicRay`, `cell_continuum_mean_intensity`, `active_nonlocal_transitions`, `ComovingVelocityGrid`, and `NonlocalMedium::sweep_cell`.
+
+### Changed
+
+- Pin `planetes-ext` to `v1.17.0` and `spectre` to `v2.1.0`.
+
 ## [1.1.4] - 2026-12-18
 
 ### Changed
