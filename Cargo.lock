@@ -125,8 +125,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "planetes-ext"
-version = "1.15.2"
-source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.15.2#398501e64b7957798b6734df1cd026d676fe48f2"
+version = "1.17.0"
+source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.17.0#6c262b2fbae89a1999e601215e43b1811211a0a9"
 dependencies = [
  "codata",
  "ndarray",
@@ -203,8 +203,8 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "spectre"
-version = "2.0.1"
-source = "git+https://github.com/PlanetesLAB/spectre.git?tag=v2.0.1#715a15bdc329f52e76ad9172a5f2701f197669ab"
+version = "2.1.0"
+source = "git+https://github.com/PlanetesLAB/spectre.git?tag=v2.1.0#242969b2113be6877c2f26c4fe8c11b6d80ed97b"
 dependencies = [
  "codata",
  "fitsio",
