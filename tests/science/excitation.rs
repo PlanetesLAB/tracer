@@ -1,15 +1,19 @@
+use std::num::NonZeroUsize;
+
 use codata::aliases::{C_CGS, H_CGS};
 use planetes_ext::physics::Blackbody;
 use planetes_ext::physics::photon_occupation;
 use planetes_ext::types::{RMatrix, RVector};
 use spectre::database::{Energy, Level};
 
-use tracer::excitation::EscapeGeometry;
-use tracer::excitation::{EscapeProbabilityWorkspace, RadiativeCoupling};
+use tracer::excitation::{AliTransition, EscapeProbabilityWorkspace, RadiativeCoupling};
+use tracer::excitation::{EscapeGeometry, IterationMethod};
 use tracer::excitation::{
-    escape_probability_equilibrium, net_radiative_cooling, ng_extrapolate, statistical_equilibrium,
+    escape_probability_equilibrium, lambda_iteration, net_radiative_cooling, ng_extrapolate,
+    statistical_equilibrium,
 };
-use tracer::line::DopplerWidth;
+use tracer::line::{DopplerWidth, LineCoefficients};
+use tracer::transfer::{mean_segment_intensity, piecewise_constant_step};
 
 #[test]
 fn reversed_trace_ladder_preserves_relative_accuracy() {
@@ -176,4 +180,113 @@ fn ng_extrapolate_handles_single_mode_slow_decay_without_overshoot() {
         err_after < 0.05 * err_before,
         "expected strong acceleration, got before={err_before:.3e} after={err_after:.3e}"
     );
+}
+
+fn two_cell_ali_sweep(
+    pops: &[RVector],
+    nu: f64,
+    a_ul: f64,
+    n_mol: f64,
+    cell_length: f64,
+    bg_j: f64,
+    width: DopplerWidth,
+) -> Vec<Vec<AliTransition>> {
+    let coeffs: Vec<LineCoefficients> = pops
+        .iter()
+        .map(|p| {
+            LineCoefficients::from_populations(nu, a_ul, 3.0, n_mol * p[1], n_mol * p[0], width)
+        })
+        .collect();
+    let mut j_bar = [0.0; 2];
+    let mut i_pos = bg_j;
+    for (idx, c) in coeffs.iter().enumerate() {
+        j_bar[idx] += 0.5 * mean_segment_intensity(i_pos, c.emissivity, c.absorption, cell_length);
+        i_pos = piecewise_constant_step(i_pos, c.emissivity, c.absorption, cell_length);
+    }
+    let mut i_neg = bg_j;
+    for (idx, c) in coeffs.iter().enumerate().rev() {
+        j_bar[idx] += 0.5 * mean_segment_intensity(i_neg, c.emissivity, c.absorption, cell_length);
+        i_neg = piecewise_constant_step(i_neg, c.emissivity, c.absorption, cell_length);
+    }
+    coeffs
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let tau = c.absorption * cell_length;
+            let escape = if tau == 0.0 {
+                1.0
+            } else {
+                -(-tau).exp_m1() / tau
+            };
+            let source = if c.absorption > 0.0 {
+                c.emissivity / c.absorption
+            } else {
+                0.0
+            };
+            let j_eff = (j_bar[idx] - (1.0 - escape) * source).max(0.0);
+            vec![AliTransition {
+                upper: 1,
+                lower: 0,
+                einstein_a: a_ul,
+                escape_fraction: escape,
+                effective_occupation: photon_occupation(nu, j_eff),
+            }]
+        })
+        .collect()
+}
+
+#[test]
+fn nonlocal_diagonal_ali_with_ng_acceleration() {
+    let levels = [
+        Level {
+            energy: Energy::from_wavenumber_cm_inv(0.0),
+            weight: 1.0,
+        },
+        Level {
+            energy: Energy::from_wavenumber_cm_inv(10.0),
+            weight: 3.0,
+        },
+    ];
+    let nu = C_CGS * 10.0;
+    let a_ul = 1e-4;
+    let c_ul = 1e-6;
+    let c_lu = c_ul * 3.0 * (-codata::SECOND_RADIATION_CONSTANT_CGS * 10.0 / 30.0).exp();
+    let mut coll = RMatrix::zeros((2, 2));
+    coll[[1, 0]] = c_ul;
+    coll[[0, 1]] = c_lu;
+
+    let bg_j = Blackbody::new(2.725).b_nu(nu);
+    let thin = statistical_equilibrium(
+        &levels,
+        &coll,
+        &[RadiativeCoupling {
+            upper: 1,
+            lower: 0,
+            einstein_a: a_ul,
+            photon_occupation: photon_occupation(nu, bg_j),
+        }],
+    )
+    .unwrap();
+
+    let method = IterationMethod::select(50.0, c_ul / (a_ul + c_ul));
+    assert_eq!(
+        method,
+        IterationMethod::DiagonalAli {
+            ng_interval: NonZeroUsize::new(8)
+        }
+    );
+    let collisions = [coll.clone(), coll];
+    let width = DopplerWidth::from_b(1e5).unwrap();
+    let solution = lambda_iteration(
+        &levels,
+        &collisions,
+        vec![thin.clone(), thin],
+        |pops| Ok(two_cell_ali_sweep(pops, nu, a_ul, 1e4, 1e14, bg_j, width)),
+        1e-9,
+        200,
+        method.ng_interval(),
+    )
+    .unwrap();
+    assert!(solution.iterations < 200);
+    assert!((solution.populations[0][1] - solution.populations[1][1]).abs() < 1e-8);
 }

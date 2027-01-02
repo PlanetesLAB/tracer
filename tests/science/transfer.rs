@@ -2,15 +2,20 @@ use std::f64::consts::PI;
 
 use planetes_ext::physics::photon_occupation;
 
-use tracer::line::LineCoefficients;
+use tracer::line::SubdivisionMethod;
+use tracer::line::{DopplerWidth, LineCoefficients};
+use tracer::line::{resonance_subdivision, uniform_velocity_subdivision};
 use tracer::radiation::ContinuumEmissivity;
 use tracer::species::Transition;
 use tracer::transfer::{
-    CharacteristicRay, CharacteristicSegment, ComovingVelocityGrid, NonlocalMedium,
+    CharacteristicRay, CharacteristicSegment, CharacteristicSweep, ComovingVelocityGrid,
+    NonlocalMedium, PolynomialUpwindInterpolation, UpwindInterpolation,
 };
+use tracer::transfer::{EmissionLimit, FormalTransferMethod};
 use tracer::transfer::{
     active_nonlocal_transitions, cell_continuum_mean_intensity, diagonal_ali_step,
-    mean_transmission, piecewise_constant_step, spherical_quadrature,
+    linear_short_characteristic, mean_transmission, parabolic_short_characteristic,
+    piecewise_constant_step, spherical_quadrature, successive_scattering_orders,
 };
 
 #[test]
@@ -217,4 +222,66 @@ fn nonlocal_medium_sweep_preserves_isothermal_equilibrium_with_velocity_gradient
         (implied_occ - expected_occ).abs() < 1e-13 * expected_occ,
         "ALI equilibrium mismatch: implied={implied_occ}, expected={expected_occ}"
     );
+}
+
+#[test]
+fn short_characteristics_subdivision_and_scattering_orders() {
+    let width = DopplerWidth::from_b(1e5).unwrap();
+    assert_eq!(
+        FormalTransferMethod::select(1.0, true),
+        FormalTransferMethod::Parabolic(EmissionLimit::Unattenuated)
+    );
+    assert_eq!(
+        SubdivisionMethod::select(12.0, 1.0),
+        SubdivisionMethod::Resonance
+    );
+    let uniform: Vec<_> = uniform_velocity_subdivision(10.0, 0.0, 2e5, &[width], 2e4)
+        .unwrap()
+        .collect();
+    assert!(uniform.len() > 1);
+    let res: Vec<_> = resonance_subdivision(0.0, 5e5, 2.5e5, width, width).collect();
+    assert!(res.len() > 2);
+
+    let c0 = LineCoefficients {
+        emissivity: 2.0,
+        absorption: 1.0,
+    };
+    let lin = linear_short_characteristic(0.5, &c0, &c0, 1.0, EmissionLimit::Unbounded);
+    let par =
+        parabolic_short_characteristic(0.5, [&c0, &c0, &c0], [1.0, 1.0], EmissionLimit::Unbounded);
+    assert!((lin - par).abs() < 1e-12);
+
+    let mut sweep = CharacteristicSweep::new(vec![Some(0.5), None]);
+    let val = sweep
+        .advance_parabolic(
+            1,
+            &[1.0],
+            &[c0, c0],
+            Some((1.0, &c0)),
+            EmissionLimit::Unbounded,
+            |_, vals| Ok(vals[0]),
+        )
+        .unwrap();
+    assert!((val - par).abs() < 1e-12);
+
+    let interp = UpwindInterpolation::linear([0.5, 0.5, 0.5]);
+    assert!((interp.intensity([[[2.0; 2]; 2]; 2]) - 2.0).abs() < 1e-15);
+    let poly = PolynomialUpwindInterpolation::new([0.0, 1.0, 2.0, 3.0], 1.5, 0.5, [0.0, 1.0], 0.5)
+        .unwrap();
+    assert!((poly.intensity([[[3.0; 2]; 2]; 4]) - 3.0).abs() < 1e-14);
+
+    let total = successive_scattering_orders(
+        vec![1.0, 2.0],
+        |prev, next| {
+            for (dst, &src) in next.iter_mut().zip(prev) {
+                *dst = 0.5 * src;
+            }
+            Ok(())
+        },
+        1e-12,
+        100,
+    )
+    .unwrap();
+    assert!((total[0] - 2.0).abs() < 1e-10);
+    assert!((total[1] - 4.0).abs() < 1e-10);
 }

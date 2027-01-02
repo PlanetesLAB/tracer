@@ -1,4 +1,5 @@
-use tracer::radiation::{ContinuumCoefficients, ContinuumSegment};
+use tracer::radiation::galactic_isrf;
+use tracer::radiation::{ContinuumCoefficients, ContinuumSegment, TabulatedRadiationField};
 use tracer::transfer::piecewise_constant_step;
 
 #[test]
@@ -40,4 +41,25 @@ fn continuum_segment_from_emissivity_matches_piecewise_constant_across_regimes()
             "tau={tau}: got={got}, via_coeff={via_coeff}"
         );
     }
+}
+
+#[test]
+fn radiation_fields_and_continuum_interpolation() {
+    let nu_10 = 115.271_201_8e9;
+    assert!(galactic_isrf(nu_10) > 0.0);
+    let tab = TabulatedRadiationField::new(&[1e10, 1e12, 1e14], &[1e-18, 1e-16, 1e-17]).unwrap();
+    assert!(tab.mean_intensity(nu_10) > 0.0);
+    assert_eq!(tab.mean_intensity(1e9), 0.0);
+
+    let c1 = ContinuumCoefficients {
+        extinction: 1e-17,
+        source_function: 1e-15,
+    };
+    let c2 = ContinuumCoefficients {
+        extinction: 2e-17,
+        source_function: 3e-15,
+    };
+    let mid = ContinuumCoefficients::interpolate([(1e-4, c1), (2e-4, c2)], 1.5e-4);
+    assert!((mid.extinction - 1.5e-17).abs() < 1e-30);
+    assert!((mid.source_function - 2e-15).abs() < 1e-29);
 }

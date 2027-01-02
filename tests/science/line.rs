@@ -1,10 +1,14 @@
 use codata::aliases::C_CGS;
 use planetes_ext::physics::Blackbody;
+use planetes_ext::types::RVector;
 use spectre::database::hitran::Transition as HitranTransition;
 use spectre::database::{Energy, PartitionFunction};
+use spectre::spectrum::{FluxUnit, SpectralUnit};
+use spectre::spectrum::{SpectralAxis, Spectrum};
 
 use tracer::line::DopplerProfile;
 use tracer::line::{DopplerWidth, FrequencyLineComponent, LineCoefficients};
+use tracer::transfer::piecewise_constant_step;
 
 #[test]
 fn frequency_grid_preserves_per_line_doppler_widths() {
@@ -134,4 +138,87 @@ fn hitran_lte_obeys_kirchhoff_law_and_matches_from_populations() {
     );
     assert!((coeff.emissivity - direct.emissivity).abs() <= 1e-14 * direct.emissivity);
     assert!((coeff.absorption - direct.absorption).abs() <= 1e-14 * direct.absorption);
+}
+
+#[test]
+fn hitran_lte_slab_to_spectre_spectrum_obeys_planck_saturation() {
+    let partition =
+        PartitionFunction::new(vec![(100.0, 50.0), (500.0, 250.0), (1000.0, 500.0)]).unwrap();
+    let transitions = [
+        HitranTransition {
+            molecule_id: 2,
+            isotopologue_id: 1,
+            wavenumber_cm_inv: 667.38,
+            line_strength: 0.0,
+            einstein_a: 1.35,
+            gamma_air: 0.0,
+            gamma_self: 0.0,
+            lower_energy: Energy::from_wavenumber_cm_inv(100.0),
+            n_air: 0.0,
+            delta_air: 0.0,
+            global_upper: String::new(),
+            global_lower: String::new(),
+            local_upper: String::new(),
+            local_lower: String::new(),
+            uncertainty_indices: String::new(),
+            reference_indices: String::new(),
+            line_mixing_flag: ' ',
+            upper_weight: 11.0,
+            lower_weight: 9.0,
+        },
+        HitranTransition {
+            molecule_id: 2,
+            isotopologue_id: 1,
+            wavenumber_cm_inv: 667.40,
+            line_strength: 0.0,
+            einstein_a: 1.40,
+            gamma_air: 0.0,
+            gamma_self: 0.0,
+            lower_energy: Energy::from_wavenumber_cm_inv(140.0),
+            n_air: 0.0,
+            delta_air: 0.0,
+            global_upper: String::new(),
+            global_lower: String::new(),
+            local_upper: String::new(),
+            local_lower: String::new(),
+            uncertainty_indices: String::new(),
+            reference_indices: String::new(),
+            line_mixing_flag: ' ',
+            upper_weight: 13.0,
+            lower_weight: 11.0,
+        },
+    ];
+
+    let temperature_k = 400.0;
+    let width = DopplerWidth::from_b(1.0e5).unwrap();
+    let density = 1e14;
+    let slab_length = 1e10;
+
+    let components: Vec<FrequencyLineComponent> = transitions
+        .iter()
+        .map(|t| FrequencyLineComponent {
+            rest_frequency_hz: C_CGS * t.wavenumber_cm_inv,
+            center: LineCoefficients::from_hitran_lte(t, temperature_k, &partition, density, width)
+                .unwrap(),
+            width,
+        })
+        .collect();
+
+    let nu0 = C_CGS * 667.39;
+    let freqs: Vec<f64> = (-40..=40).map(|i| nu0 + f64::from(i) * 5e7).collect();
+    let coeffs = DopplerProfile::Analytic
+        .blended_coefficients_on_grid(&components, &freqs, 0.0)
+        .unwrap();
+    let intensities: RVector = coeffs
+        .iter()
+        .map(|c| piecewise_constant_step(0.0, c.emissivity, c.absorption, slab_length))
+        .collect();
+
+    let planck = Blackbody::new(temperature_k).b_nu(nu0);
+    let peak = intensities.iter().copied().fold(0.0_f64, f64::max);
+    assert!((peak - planck).abs() < 1e-3 * planck);
+
+    let axis = SpectralAxis::from_centers(RVector::from_vec(freqs), SpectralUnit::Hz).unwrap();
+    let spectrum = Spectrum::new(axis, intensities, FluxUnit::ErgPerSPerCm2PerHzPerSr).unwrap();
+    assert!(spectrum.integrated_flux().unwrap().value > 0.0);
 }
